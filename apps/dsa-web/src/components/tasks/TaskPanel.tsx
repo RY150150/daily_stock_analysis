@@ -1,5 +1,5 @@
 import type React from 'react';
-import { ChevronDown, RefreshCw, Workflow } from 'lucide-react';
+import { ChevronDown, CircleStop, RefreshCw, Workflow } from 'lucide-react';
 import { Badge, Button, Card, StatusDot, Tooltip } from '../common';
 import { DashboardPanelHeader } from '../dashboard';
 import type { TaskInfo } from '../../types/analysis';
@@ -12,12 +12,13 @@ import { useUiLanguage } from '../../contexts/UiLanguageContext';
 interface TaskItemProps {
   task: TaskInfo;
   onOpenRunFlow?: (task: TaskInfo) => void;
+  onCancelTask?: (task: TaskInfo) => void;
 }
 
 /**
  * 单个任务项
  */
-const TaskItem: React.FC<TaskItemProps> = ({ task, onOpenRunFlow }) => {
+const TaskItem: React.FC<TaskItemProps> = ({ task, onOpenRunFlow, onCancelTask }) => {
   const { language, t } = useUiLanguage();
   const isPending = task.status === 'pending';
   const isProcessing = task.status === 'processing';
@@ -34,6 +35,7 @@ const TaskItem: React.FC<TaskItemProps> = ({ task, onOpenRunFlow }) => {
   const traceId = (task.traceId || '').trim();
   const requestedPhaseLabel = getRequestedPhaseLabel(task.analysisPhase, language);
   const requestedPhaseVariant = task.analysisPhase === 'auto' ? 'default' : 'info';
+  const canCancel = (isPending || isProcessing) && !isCancelRequested;
 
   return (
     <div className="home-subpanel grid min-w-0 gap-2.5 px-3 py-2.5" data-testid="task-panel-item">
@@ -79,6 +81,33 @@ const TaskItem: React.FC<TaskItemProps> = ({ task, onOpenRunFlow }) => {
                   })}
                 >
                   <Workflow className="h-4 w-4" aria-hidden="true" />
+                </Button>
+              </span>
+            </Tooltip>
+          ) : null}
+          {onCancelTask && canCancel ? (
+            <Tooltip content={t('taskPanel.cancelTask')}>
+              <span className="inline-flex">
+                <Button
+                  type="button"
+                  variant="danger-subtle"
+                  size="xsm"
+                  className="h-8 w-8 px-0"
+                  onClick={(event) => {
+                    event.stopPropagation();
+                    const stock = task.stockName || task.stockCode;
+                    const confirmed = window.confirm(
+                      t('taskPanel.cancelConfirm', { stock }),
+                    );
+                    if (confirmed) {
+                      onCancelTask(task);
+                    }
+                  }}
+                  aria-label={t('taskPanel.cancelTaskAria', {
+                    stock: task.stockName || task.stockCode,
+                  })}
+                >
+                  <CircleStop className="h-4 w-4" aria-hidden="true" />
                 </Button>
               </span>
             </Tooltip>
@@ -158,6 +187,8 @@ interface TaskPanelProps {
   className?: string;
   /** 打开运行流面板 */
   onOpenRunFlow?: (task: TaskInfo) => void;
+  /** 安全终止任务 */
+  onCancelTask?: (task: TaskInfo) => void;
 }
 
 /**
@@ -170,6 +201,7 @@ export const TaskPanel: React.FC<TaskPanelProps> = ({
   title,
   className = '',
   onOpenRunFlow,
+  onCancelTask,
 }) => {
   const { t } = useUiLanguage();
   // 筛选活跃任务（pending / processing / cancel requested）
@@ -222,7 +254,12 @@ export const TaskPanel: React.FC<TaskPanelProps> = ({
       <div className="max-h-64 overflow-y-auto p-2">
         <div className="space-y-2">
           {activeTasks.map((task) => (
-            <TaskItem key={task.taskId} task={task} onOpenRunFlow={onOpenRunFlow} />
+            <TaskItem
+              key={task.taskId}
+              task={task}
+              onOpenRunFlow={onOpenRunFlow}
+              onCancelTask={onCancelTask}
+            />
           ))}
         </div>
       </div>

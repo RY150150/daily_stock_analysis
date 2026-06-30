@@ -464,6 +464,7 @@ def analyze_position(symbol: str, request: PortfolioPositionAnalysisRequest) -> 
         portfolio_context=context,
         report_type="detailed",
         analysis_phase=request.analysis_phase,
+        analysis_mode=request.analysis_mode,
         force_refresh=bool(request.force),
         notify=True,
     )
@@ -483,6 +484,7 @@ def analyze_position(symbol: str, request: PortfolioPositionAnalysisRequest) -> 
         status="pending",
         message=f"分析任务已加入队列: {task.stock_code}",
         analysis_phase=task.analysis_phase,
+        analysis_mode=task.analysis_mode,
     )
     return response
 

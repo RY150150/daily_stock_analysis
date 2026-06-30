@@ -9,6 +9,7 @@ import type {
   MarketReviewAccepted,
   MarketReviewRequest,
   TaskStatus,
+  TaskInfo,
   TaskListResponse,
 } from '../types/analysis';
 import type { RunFlowSnapshot } from '../types/runFlow';
@@ -29,6 +30,7 @@ export const analysisApi = {
       force_refresh: data.forceRefresh || false,
       async_mode: data.asyncMode || false,
       analysis_phase: data.analysisPhase || 'auto',
+      analysis_mode: data.analysisMode || 'basic',
       stock_name: data.stockName,
       original_query: data.originalQuery,
       selection_source: data.selectionSource,
@@ -65,6 +67,7 @@ export const analysisApi = {
       force_refresh: data.forceRefresh || false,
       async_mode: true,
       analysis_phase: data.analysisPhase || 'auto',
+      analysis_mode: data.analysisMode || 'basic',
       stock_name: data.stockName,
       original_query: data.originalQuery,
       selection_source: data.selectionSource,
@@ -160,6 +163,18 @@ export const analysisApi = {
     const data = toCamelCase<TaskListResponse>(response.data);
 
     return data;
+  },
+
+  /**
+   * Request safe cooperative cancellation for an active async task.
+   * @param taskId Task ID
+   */
+  cancelTask: async (taskId: string): Promise<TaskInfo> => {
+    const response = await apiClient.post<Record<string, unknown>>(
+      `/api/v1/analysis/tasks/${encodeURIComponent(taskId)}/cancel`
+    );
+
+    return toCamelCase<TaskInfo>(response.data);
   },
 
   /**

@@ -35,6 +35,7 @@ from src.services.run_diagnostics import (
 )
 from src.utils.analysis_metadata import SELECTION_SOURCES
 from src.services.stock_code_utils import resolve_index_stock_code_for_analysis
+from src.services.task_cancellation import TaskCancelledError
 
 logger = logging.getLogger(__name__)
 
@@ -76,6 +77,7 @@ class TaskInfo:
     error: Optional[str] = None
     report_type: str = "detailed"
     analysis_phase: str = "auto"
+    analysis_mode: str = "basic"
     created_at: datetime = field(default_factory=datetime.now)
     started_at: Optional[datetime] = None
     completed_at: Optional[datetime] = None
@@ -100,6 +102,7 @@ class TaskInfo:
             "message": self.message,
             "report_type": self.report_type,
             "analysis_phase": self.analysis_phase,
+            "analysis_mode": self.analysis_mode,
             "created_at": self.created_at.isoformat(),
             "started_at": self.started_at.isoformat() if self.started_at else None,
             "completed_at": self.completed_at.isoformat() if self.completed_at else None,
@@ -122,6 +125,7 @@ class TaskInfo:
             error=self.error,
             report_type=self.report_type,
             analysis_phase=self.analysis_phase,
+            analysis_mode=self.analysis_mode,
             created_at=self.created_at,
             started_at=self.started_at,
             completed_at=self.completed_at,
@@ -329,6 +333,7 @@ class AnalysisTaskQueue:
         portfolio_context: Optional[Dict[str, Any]] = None,
         report_type: str = "detailed",
         analysis_phase: str = "auto",
+        analysis_mode: str = "basic",
         force_refresh: bool = False,
         skills: Optional[List[str]] = None,
         report_language: Optional[str] = None,
@@ -364,6 +369,7 @@ class AnalysisTaskQueue:
             portfolio_context=portfolio_context,
             report_type=report_type,
             analysis_phase=analysis_phase,
+            analysis_mode=analysis_mode,
             force_refresh=force_refresh,
             skills=skills,
             report_language=report_language,
@@ -382,6 +388,7 @@ class AnalysisTaskQueue:
         portfolio_context: Optional[Dict[str, Any]] = None,
         report_type: str = "detailed",
         analysis_phase: str = "auto",
+        analysis_mode: str = "basic",
         force_refresh: bool = False,
         notify: bool = True,
         skills: Optional[List[str]] = None,
@@ -423,6 +430,7 @@ class AnalysisTaskQueue:
                     message="任务已加入队列",
                     report_type=report_type,
                     analysis_phase=analysis_phase or "auto",
+                    analysis_mode=analysis_mode or "basic",
                     original_query=original_query,
                     selection_source=selection_source,
                     query_source=query_source or "api",
@@ -443,6 +451,7 @@ class AnalysisTaskQueue:
                         notify,
                         task_skills,
                         report_language,
+                        analysis_mode,
                     )
                 except Exception:
                     # Roll back the current batch to avoid partial submission.
@@ -531,6 +540,71 @@ class AnalysisTaskQueue:
         with self._data_lock:
             task = self._tasks.get(task_id)
             return task.copy() if task else None
+
+    def _release_analysis_slot_locked(self, task: TaskInfo) -> None:
+        """Release duplicate-submission lock for a task without deleting data."""
+        dedupe_key = _dedupe_stock_code_key(task.stock_code)
+        if self._analyzing_stocks.get(dedupe_key) == task.task_id:
+            del self._analyzing_stocks[dedupe_key]
+
+    def _mark_task_cancelled_locked(
+        self,
+        task: TaskInfo,
+        *,
+        message: str = "任务已终止",
+    ) -> TaskInfo:
+        """Move a task to cancelled state while preserving its task record."""
+        task.status = TaskStatus.CANCELLED
+        task.completed_at = datetime.now()
+        task.error = None
+        task.message = message
+        task.progress = min(max(task.progress, 0), 99)
+        self._release_analysis_slot_locked(task)
+        return task.copy()
+
+    def is_cancel_requested(self, task_id: str) -> bool:
+        """Return True when a task should stop before committing results."""
+        with self._data_lock:
+            task = self._tasks.get(task_id)
+            return bool(task and task.status in (TaskStatus.CANCEL_REQUESTED, TaskStatus.CANCELLED))
+
+    def cancel_task(self, task_id: str) -> Optional[TaskInfo]:
+        """
+        Request cooperative cancellation for a task.
+
+        Safety notes:
+        - This never deletes task records, history, reports, holdings, or config.
+        - Pending tasks can often be cancelled immediately.
+        - Processing tasks are asked to stop and are checked again before their
+          results are committed, because Python worker threads cannot be killed
+          safely in the middle of blocking I/O.
+        """
+        with self._data_lock:
+            task = self._tasks.get(task_id)
+            if not task:
+                return None
+
+            if task.status in (TaskStatus.COMPLETED, TaskStatus.FAILED, TaskStatus.CANCELLED):
+                return task.copy()
+
+            future = self._futures.get(task_id)
+            future_cancelled = False
+            if future is not None:
+                future_cancelled = future.cancel()
+
+            if task.status == TaskStatus.PENDING or future_cancelled:
+                task_snapshot = self._mark_task_cancelled_locked(
+                    task,
+                    message="任务已终止，未写入新分析结果",
+                )
+            else:
+                task.status = TaskStatus.CANCEL_REQUESTED
+                task.message = "已请求终止，正在等待当前步骤安全结束"
+                task_snapshot = task.copy()
+
+        self._broadcast_event("task_progress", task_snapshot.to_dict())
+        logger.info("[TaskQueue] 任务终止请求: %s (%s)", task_id, task_snapshot.stock_code)
+        return task_snapshot
 
     def append_task_flow_event(
         self,
@@ -667,6 +741,7 @@ class AnalysisTaskQueue:
         notify: bool = True,
         skills: Optional[List[str]] = None,
         report_language: Optional[str] = None,
+        analysis_mode: str = "basic",
     ) -> Optional[Dict[str, Any]]:
         """
         执行分析任务（在线程池中运行）
@@ -684,6 +759,13 @@ class AnalysisTaskQueue:
         with self._data_lock:
             task = self._tasks.get(task_id)
             if not task:
+                return None
+            if task.status in (TaskStatus.CANCEL_REQUESTED, TaskStatus.CANCELLED):
+                task_snapshot = self._mark_task_cancelled_locked(
+                    task,
+                    message="任务已终止，未开始分析",
+                )
+                self._broadcast_event("task_progress", task_snapshot.to_dict())
                 return None
             trace_id = task.trace_id or task_id
             analysis_phase = task.analysis_phase
@@ -704,6 +786,8 @@ class AnalysisTaskQueue:
             service = AnalysisService()
 
             def _on_progress(progress: int, message: str) -> None:
+                if self.is_cancel_requested(task_id):
+                    raise TaskCancelledError("任务已请求终止")
                 self.update_task_progress(task_id, progress, message)
 
             diag_token = None
@@ -729,6 +813,7 @@ class AnalysisTaskQueue:
                 query_source=query_source,
                 portfolio_context=portfolio_context,
                 report_language=report_language,
+                analysis_mode=analysis_mode,
             )
             reset_run_diagnostic_context(diag_token)
             diag_token = None
@@ -738,6 +823,16 @@ class AnalysisTaskQueue:
                 with self._data_lock:
                     task = self._tasks.get(task_id)
                     if task:
+                        if task.status in (TaskStatus.CANCEL_REQUESTED, TaskStatus.CANCELLED):
+                            task_snapshot = self._mark_task_cancelled_locked(
+                                task,
+                                message="任务已终止，分析结果未写入任务记录",
+                            )
+                            self._broadcast_event("task_progress", task_snapshot.to_dict())
+                            logger.info(f"[TaskQueue] 任务已终止: {task_id} ({stock_code})")
+                            self._cleanup_old_tasks()
+                            return None
+
                         task.status = TaskStatus.COMPLETED
                         task.progress = 100
                         task.completed_at = datetime.now()
@@ -746,9 +841,7 @@ class AnalysisTaskQueue:
                         task.stock_name = result.get("stock_name", task.stock_name)
                         
                         # 从分析中集合移除
-                        dedupe_key = _dedupe_stock_code_key(task.stock_code)
-                        if dedupe_key in self._analyzing_stocks:
-                            del self._analyzing_stocks[dedupe_key]
+                        self._release_analysis_slot_locked(task)
                 
                 self._broadcast_event("task_completed", task.to_dict())
                 logger.info(f"[TaskQueue] 任务完成: {task_id} ({stock_code})")
@@ -765,22 +858,28 @@ class AnalysisTaskQueue:
             if "diag_token" in locals():
                 reset_run_diagnostic_context(diag_token)
             error_msg = str(e)
-            logger.error(f"[TaskQueue] 任务失败: {task_id} ({stock_code}), 错误: {error_msg}")
             
             with self._data_lock:
                 task = self._tasks.get(task_id)
                 if task:
-                    task.status = TaskStatus.FAILED
+                    if task.status in (TaskStatus.CANCEL_REQUESTED, TaskStatus.CANCELLED):
+                        task.status = TaskStatus.CANCELLED
+                        task.error = None
+                        task.message = "任务已终止"
+                    else:
+                        task.status = TaskStatus.FAILED
+                        task.error = error_msg[:200]  # 限制错误信息长度
+                        task.message = f"分析失败: {error_msg[:50]}"
                     task.completed_at = datetime.now()
-                    task.error = error_msg[:200]  # 限制错误信息长度
-                    task.message = f"分析失败: {error_msg[:50]}"
-                    
-                    # 从分析中集合移除
-                    dedupe_key = _dedupe_stock_code_key(task.stock_code)
-                    if dedupe_key in self._analyzing_stocks:
-                        del self._analyzing_stocks[dedupe_key]
+                    self._release_analysis_slot_locked(task)
+
+            if task and task.status == TaskStatus.CANCELLED:
+                logger.info(f"[TaskQueue] 任务已终止: {task_id} ({stock_code})")
+            else:
+                logger.error(f"[TaskQueue] 任务失败: {task_id} ({stock_code}), 错误: {error_msg}")
             
-            self._broadcast_event("task_failed", task.to_dict())
+            event_type = "task_progress" if task and task.status == TaskStatus.CANCELLED else "task_failed"
+            self._broadcast_event(event_type, task.to_dict())
             
             # 清理过期任务
             self._cleanup_old_tasks()
@@ -805,6 +904,13 @@ class AnalysisTaskQueue:
         with self._data_lock:
             task = self._tasks.get(task_id)
             if not task:
+                return None
+            if task.status in (TaskStatus.CANCEL_REQUESTED, TaskStatus.CANCELLED):
+                task_snapshot = self._mark_task_cancelled_locked(
+                    task,
+                    message="任务已终止，未开始执行",
+                )
+                self._broadcast_event("task_progress", task_snapshot.to_dict())
                 return None
 
             trace_id = task.trace_id or task_id
@@ -835,6 +941,15 @@ class AnalysisTaskQueue:
             with self._data_lock:
                 task = self._tasks.get(task_id)
                 if task:
+                    if task.status in (TaskStatus.CANCEL_REQUESTED, TaskStatus.CANCELLED):
+                        task_snapshot = self._mark_task_cancelled_locked(
+                            task,
+                            message="任务已终止，结果未写入任务记录",
+                        )
+                        self._broadcast_event("task_progress", task_snapshot.to_dict())
+                        self._cleanup_old_tasks()
+                        return None
+
                     task.status = TaskStatus.COMPLETED
                     task.progress = 100
                     task.completed_at = datetime.now()
@@ -856,13 +971,19 @@ class AnalysisTaskQueue:
             with self._data_lock:
                 task = self._tasks.get(task_id)
                 if task:
-                    task.status = TaskStatus.FAILED
+                    if task.status in (TaskStatus.CANCEL_REQUESTED, TaskStatus.CANCELLED):
+                        task.status = TaskStatus.CANCELLED
+                        task.error = None
+                        task.message = "任务已终止"
+                    else:
+                        task.status = TaskStatus.FAILED
+                        task.error = error_msg[:200]
+                        task.message = f"任务失败: {error_msg[:80]}"
                     task.completed_at = datetime.now()
-                    task.error = error_msg[:200]
-                    task.message = f"任务失败: {error_msg[:80]}"
 
             if task:
-                self._broadcast_event("task_failed", task.to_dict())
+                event_type = "task_progress" if task.status == TaskStatus.CANCELLED else "task_failed"
+                self._broadcast_event(event_type, task.to_dict())
 
             self._cleanup_old_tasks()
             return None

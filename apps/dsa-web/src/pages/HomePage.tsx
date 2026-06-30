@@ -1,6 +1,6 @@
 import type React from 'react';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { BarChart3, Check, SlidersHorizontal, X } from 'lucide-react';
+import { BarChart3, Check, Layers3, SlidersHorizontal, X } from 'lucide-react';
 import { useLocation, useNavigate } from 'react-router-dom';
 import { getParsedApiError, type ParsedApiError } from '../api/error';
 import { analysisApi } from '../api/analysis';
@@ -22,6 +22,7 @@ import { useUiLanguage } from '../contexts/UiLanguageContext';
 import type { SetupStatusResponse } from '../types/systemConfig';
 import { normalizeReportLanguage } from '../utils/reportLanguage';
 import type { MarketReviewPayload, StockBarItem, TaskInfo } from '../types/analysis';
+import type { AnalysisMode } from '../types/analysis';
 import type { RunFlowSnapshotSource } from '../types/runFlow';
 
 type MarketReviewNotice = {
@@ -43,6 +44,18 @@ type StockAnalysisNavigationState = {
 
 const DUPLICATE_BANNER_AUTO_DISMISS_MS = 5000;
 
+const DEEP_ANALYSIS_EXTRA_FACTORS = [
+  '实时 PE/PB/市值/换手率/涨跌停',
+  '一致预期 EPS、forward PE、PEG',
+  '个股研报、行业研报摘要',
+  '120 日日级资金流、分钟级资金流',
+  '龙虎榜席位、全市场龙虎榜',
+  '限售解禁、融资融券、大宗交易',
+  '股东户数、分红送转',
+  '巨潮公告、东财个股新闻、财报三表',
+  '热点题材归因、北向资金、行业排名',
+];
+
 const HomePage: React.FC = () => {
   const navigate = useNavigate();
   const location = useLocation();
@@ -54,6 +67,8 @@ const HomePage: React.FC = () => {
   const [marketReviewReport, setMarketReviewReport] = useState<string | null>(null);
   const [marketReviewPayload, setMarketReviewPayload] = useState<MarketReviewPayload | null>(null);
   const [analysisSkills, setAnalysisSkills] = useState<SkillInfo[]>([]);
+  const [analysisMode, setAnalysisMode] = useState<AnalysisMode>('basic');
+  const analysisModeRef = useRef<AnalysisMode>('basic');
   const [selectedStrategyId, setSelectedStrategyId] = useState('');
   const [strategyMenuOpen, setStrategyMenuOpen] = useState(false);
   const [runFlowDrawer, setRunFlowDrawer] = useState<RunFlowDrawerState>({ open: false });
@@ -71,6 +86,12 @@ const HomePage: React.FC = () => {
       window.clearInterval(marketReviewPollTimer.current);
       marketReviewPollTimer.current = null;
     }
+  }, []);
+
+  const updateAnalysisMode = useCallback((updater: AnalysisMode | ((current: AnalysisMode) => AnalysisMode)) => {
+    const nextMode = typeof updater === 'function' ? updater(analysisModeRef.current) : updater;
+    analysisModeRef.current = nextMode;
+    setAnalysisMode(nextMode);
   }, []);
 
   const scrollMarketReviewFeedbackIntoView = useCallback(() => {
@@ -113,7 +134,6 @@ const HomePage: React.FC = () => {
     clearError,
     loadInitialHistory,
     refreshHistory,
-    refreshHistoryForCompletedTask,
     loadMarketReviewHistory,
     refreshMarketReviewHistory,
     selectHistoryItem,
@@ -124,6 +144,7 @@ const HomePage: React.FC = () => {
     syncTaskUpdated,
     syncTaskFailed,
     refreshActiveTasks,
+    cancelTask,
     removeTask,
     openMarkdownDrawer,
     closeMarkdownDrawer,
@@ -131,6 +152,7 @@ const HomePage: React.FC = () => {
     closeHistoryTrend,
     setStockHistoryRange,
     loadMoreStockHistory,
+    deleteStockHistoryRecord,
     stockBarItems,
     isLoadingStockBar,
     loadStockBar,
@@ -360,7 +382,6 @@ const HomePage: React.FC = () => {
   useDashboardLifecycle({
     loadInitialHistory,
     refreshHistory,
-    refreshHistoryForCompletedTask,
     loadMarketReviewHistory,
     refreshMarketReviewHistory,
     loadStockBar,
@@ -371,6 +392,10 @@ const HomePage: React.FC = () => {
     refreshActiveTasks,
     removeTask,
   });
+
+  const handleCancelTask = useCallback((taskId: string) => {
+    void cancelTask(taskId);
+  }, [cancelTask]);
 
   const watchlistState = useWatchlist();
 
@@ -418,6 +443,7 @@ const HomePage: React.FC = () => {
         originalQuery: query,
         selectionSource: selectionSource ?? 'manual',
         skills: selectedAnalysisSkills,
+        analysisMode: analysisModeRef.current,
       });
     },
     [query, selectedAnalysisSkills, submitAnalysis],
@@ -460,6 +486,7 @@ const HomePage: React.FC = () => {
       selectionSource: 'manual',
       forceRefresh: true,
       skills: selectedAnalysisSkills,
+      analysisMode: analysisModeRef.current,
     });
   }, [selectedAnalysisSkills, selectedReport, submitAnalysis]);
 
@@ -662,7 +689,11 @@ const HomePage: React.FC = () => {
   const sidebarContent = useMemo(
     () => (
       <div className="flex min-h-0 h-full flex-col gap-3 overflow-hidden">
-        <TaskPanel tasks={activeTasks} onOpenRunFlow={openTaskRunFlow} />
+        <TaskPanel
+          tasks={activeTasks}
+          onOpenRunFlow={openTaskRunFlow}
+          onCancelTask={(task) => handleCancelTask(task.taskId)}
+        />
         <StockBar
           items={mergedStockBarItems}
           isLoading={isLoadingStockBar}
@@ -677,6 +708,7 @@ const HomePage: React.FC = () => {
     ),
     [
       activeTasks,
+      handleCancelTask,
       mergedStockBarItems,
       isLoadingStockBar,
       handleHistoryItemClick,
@@ -772,6 +804,52 @@ const HomePage: React.FC = () => {
               ) : null}
             </div>
             <div className="flex min-w-0 flex-shrink-0 items-center gap-2.5">
+              <div className="group relative flex-shrink-0">
+                <button
+                  type="button"
+                  onClick={() => updateAnalysisMode((mode) => (mode === 'deep' ? 'basic' : 'deep'))}
+                  disabled={isAnalyzing}
+                  aria-pressed={analysisMode === 'deep'}
+                  aria-label={`${t('home.analysisMode')}: ${analysisMode === 'deep' ? t('home.deepAnalysis') : t('home.basicAnalysis')}`}
+                  aria-describedby="deep-analysis-tooltip"
+                  className={`home-surface-button flex h-10 items-center gap-1.5 rounded-xl px-3 text-xs transition-colors disabled:cursor-not-allowed disabled:opacity-60 ${
+                    analysisMode === 'deep'
+                      ? 'border-primary/45 bg-primary/10 text-primary'
+                      : 'text-secondary-text hover:text-foreground'
+                  }`}
+                >
+                  <Layers3 className="h-4 w-4 flex-shrink-0" aria-hidden="true" />
+                  <span className="whitespace-nowrap">
+                    {analysisMode === 'deep' ? t('home.deepAnalysis') : t('home.basicAnalysis')}
+                  </span>
+                </button>
+                <div
+                  id="deep-analysis-tooltip"
+                  role="tooltip"
+                  className="pointer-events-none absolute right-0 top-12 z-[140] w-[min(22rem,calc(100vw-1.5rem))] translate-y-1 rounded-xl border border-subtle bg-elevated p-3 text-left text-xs text-secondary-text opacity-0 shadow-2xl transition-all duration-150 group-hover:pointer-events-auto group-hover:translate-y-0 group-hover:opacity-100 group-focus-within:pointer-events-auto group-focus-within:translate-y-0 group-focus-within:opacity-100"
+                >
+                  <div className="font-medium text-foreground">{t('home.deepAnalysisTooltipTitle')}</div>
+                  <div className="mt-2 grid gap-2 sm:grid-cols-2">
+                    <div>
+                      <div className="mb-1 font-medium text-foreground">{t('home.basicAnalysisCapabilities')}</div>
+                      <ul className="space-y-1 leading-5">
+                        <li>{t('home.basicAnalysisFactorKline')}</li>
+                        <li>{t('home.basicAnalysisFactorTechnical')}</li>
+                        <li>{t('home.basicAnalysisFactorNews')}</li>
+                        <li>{t('home.basicAnalysisFactorReport')}</li>
+                      </ul>
+                    </div>
+                    <div>
+                      <div className="mb-1 font-medium text-primary">{t('home.deepAnalysisCapabilities')}</div>
+                      <ul className="space-y-1 leading-5">
+                        {DEEP_ANALYSIS_EXTRA_FACTORS.map((factor) => (
+                          <li key={factor}>{factor}</li>
+                        ))}
+                      </ul>
+                    </div>
+                  </div>
+                </div>
+              </div>
               <label className="flex h-10 flex-shrink-0 cursor-pointer items-center gap-1.5 rounded-xl border border-subtle bg-surface/60 px-3 text-xs text-secondary-text select-none transition-colors hover:border-subtle-hover hover:text-foreground">
                 <input
                   type="checkbox"
@@ -1018,6 +1096,7 @@ const HomePage: React.FC = () => {
                     onRangeChange={(range) => void setStockHistoryRange(range)}
                     onLoadMore={() => void loadMoreStockHistory()}
                     onSelectRecord={(recordId) => void selectHistoryItem(recordId)}
+                    onDeleteRecord={(recordId) => deleteStockHistoryRecord(recordId)}
                     onRetry={() => void openHistoryTrend()}
                   />
                 ) : (

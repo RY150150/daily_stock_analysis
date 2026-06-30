@@ -52,6 +52,15 @@ function getCallTypeLabel(callType: string, t: Translate): string {
   return key ? t(key) : t('usage.callType.unknown', { type: callType || '-' });
 }
 
+function getSubjectLabel(item: { stockCode?: string | null; stockName?: string | null }): string {
+  const code = item.stockCode?.trim();
+  const name = item.stockName?.trim();
+  if (name && code) {
+    return `${name} / ${code}`;
+  }
+  return name || code || '-';
+}
+
 function buildParsedError(error: unknown, t: Translate): ParsedApiError {
   if (error && typeof error === 'object' && 'parsedError' in error) {
     const parsedError = (error as { parsedError?: ParsedApiError }).parsedError;
@@ -258,30 +267,31 @@ const TokenUsagePage: React.FC = () => {
                   <table className="min-w-full divide-y divide-border/70 text-sm">
                     <thead className="bg-surface-2/70 text-left text-xs uppercase tracking-[0.16em] text-secondary-text">
                       <tr>
-                        <th className="px-4 py-3 font-medium">{t('usage.table.time')}</th>
-                        <th className="px-4 py-3 font-medium">{t('usage.table.type')}</th>
-                        <th className="px-4 py-3 font-medium">{t('usage.table.model')}</th>
-                        <th className="px-4 py-3 text-right font-medium">Prompt</th>
-                        <th className="px-4 py-3 text-right font-medium">Completion</th>
+	                        <th className="px-4 py-3 font-medium">{t('usage.table.time')}</th>
+	                        <th className="px-4 py-3 font-medium">{t('usage.table.type')}</th>
+	                        <th className="px-4 py-3 font-medium">{t('usage.table.subject')}</th>
+	                        <th className="px-4 py-3 font-medium">{t('usage.table.model')}</th>
+	                        <th className="px-4 py-3 text-right font-medium">Prompt</th>
+	                        <th className="px-4 py-3 text-right font-medium">Completion</th>
                         <th className="px-4 py-3 text-right font-medium">Total</th>
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-border/60">
                       {dashboard.recentCalls.length ? dashboard.recentCalls.map((item) => (
                         <tr key={item.id} className="hover:bg-hover/60">
-                          <td className="whitespace-nowrap px-4 py-3 text-secondary-text">{formatDateTime(item.calledAt, language)}</td>
-                          <td className="whitespace-nowrap px-4 py-3 text-foreground">{getCallTypeLabel(item.callType, t)}</td>
-                          <td className="min-w-56 px-4 py-3">
-                            <div className="max-w-[18rem] truncate font-medium text-foreground">{item.model}</div>
-                            {item.stockCode ? <div className="text-xs text-secondary-text">{item.stockCode}</div> : null}
-                          </td>
+	                          <td className="whitespace-nowrap px-4 py-3 text-secondary-text">{formatDateTime(item.calledAt, language)}</td>
+	                          <td className="whitespace-nowrap px-4 py-3 text-foreground">{getCallTypeLabel(item.callType, t)}</td>
+	                          <td className="min-w-44 px-4 py-3 text-secondary-text">{getSubjectLabel(item)}</td>
+	                          <td className="min-w-56 px-4 py-3">
+	                            <div className="max-w-[18rem] truncate font-medium text-foreground">{item.model}</div>
+	                          </td>
                           <td className="whitespace-nowrap px-4 py-3 text-right text-secondary-text">{formatNumber(item.promptTokens, language)}</td>
                           <td className="whitespace-nowrap px-4 py-3 text-right text-secondary-text">{formatNumber(item.completionTokens, language)}</td>
                           <td className="whitespace-nowrap px-4 py-3 text-right font-medium text-foreground">{formatNumber(item.totalTokens, language)}</td>
                         </tr>
                       )) : (
                         <tr>
-                          <td colSpan={6} className="px-4 py-8 text-center text-secondary-text">{t('usage.noRecentCalls')}</td>
+	                          <td colSpan={7} className="px-4 py-8 text-center text-secondary-text">{t('usage.noRecentCalls')}</td>
                         </tr>
                       )}
                     </tbody>

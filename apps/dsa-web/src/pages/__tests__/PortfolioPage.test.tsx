@@ -97,7 +97,7 @@ vi.mock('recharts', () => ({
 type AccountItem = {
   id: number;
   name: string;
-  market?: 'cn' | 'hk' | 'us' | 'jp' | 'kr' | 'tw';
+  market?: 'cn' | 'hk' | 'us' | 'jp' | 'kr';
   baseCurrency?: string;
 };
 
@@ -121,8 +121,6 @@ function makeSnapshot(options: {
   accountId?: number;
   fxStale?: boolean;
   accountCount?: number;
-  dataQuality?: string;
-  limitations?: string[];
   positions?: Array<Record<string, unknown>>;
 } = {}) {
   const accountId = options.accountId ?? 1;
@@ -139,8 +137,6 @@ function makeSnapshot(options: {
     feeTotal: 0,
     taxTotal: 0,
     fxStale: options.fxStale ?? true,
-    dataQuality: options.dataQuality ?? 'ok',
-    limitations: options.limitations ?? [],
     accounts: [
       {
         accountId,
@@ -352,21 +348,6 @@ describe('PortfolioPage FX refresh', () => {
 
     expect(await screen.findByText('过期')).toBeInTheDocument();
     expect(screen.getByRole('button', { name: '刷新汇率' })).toBeInTheDocument();
-  });
-
-  it('shows aggregate partial valuation limitations near summary totals', async () => {
-    getSnapshot.mockResolvedValueOnce(makeSnapshot({
-      dataQuality: 'partial',
-      limitations: ['realtime_quote_best_effort', 'fx_and_cost_basis_partial'],
-    }));
-
-    render(<PortfolioPage />);
-
-    await waitForInitialLoad();
-
-    expect(await screen.findByText('组合估值限制')).toBeInTheDocument();
-    expect(screen.getByText(/实时行情为尽力获取/)).toBeInTheDocument();
-    expect(screen.getByText(/汇率与成本基础为部分口径/)).toBeInTheDocument();
   });
 
   it('renders portfolio risk drawdown labels in English UI mode', async () => {
@@ -849,16 +830,41 @@ describe('PortfolioPage FX refresh', () => {
 
     const row = screen.getByText('HK00700').closest('tr');
     expect(row).not.toBeNull();
-    fireEvent.click(within(row as HTMLTableRowElement).getByRole('button', { name: '分析' }));
+    fireEvent.click(within(row as HTMLTableRowElement).getByRole('button', { name: '普通分析' }));
 
     await waitFor(() => {
       expect(analyzePosition).toHaveBeenCalledWith('HK00700', {
         accountId: 1,
         analysisPhase: 'auto',
+        analysisMode: 'basic',
         force: false,
       });
     });
     expect(await screen.findByText('已提交 HK00700 分析任务：task-portfolio-1')).toBeInTheDocument();
+  });
+
+  it('submits deep analysis for a held position when requested', async () => {
+    getSnapshot.mockResolvedValueOnce(makeSnapshot({ positions: [
+      { symbol: '600519', market: 'cn', currency: 'CNY', quantity: 1, avgCost: 1500, totalCost: 1500, lastPrice: 1600, marketValueBase: 1600, unrealizedPnlBase: 100, unrealizedPnlPct: 6.67, valuationCurrency: 'CNY', priceSource: 'history_close', priceDate: '2026-06-17', priceStale: false, priceAvailable: true },
+    ] }));
+
+    render(<PortfolioPage />);
+
+    await waitForInitialLoad();
+
+    const row = screen.getByText('600519').closest('tr');
+    expect(row).not.toBeNull();
+    fireEvent.click(within(row as HTMLTableRowElement).getByRole('button', { name: '深度分析' }));
+
+    await waitFor(() => {
+      expect(analyzePosition).toHaveBeenCalledWith('600519', {
+        accountId: 1,
+        analysisPhase: 'auto',
+        analysisMode: 'deep',
+        force: false,
+      });
+    });
+    expect(await screen.findByText('已提交 600519 深度分析任务：task-portfolio-1')).toBeInTheDocument();
   });
 
   it('prefers disabled feedback over empty-pair feedback when refresh is disabled', async () => {

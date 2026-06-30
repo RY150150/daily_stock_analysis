@@ -110,6 +110,28 @@ def _get_task_trace_id(task: Any) -> Optional[str]:
     return None
 
 
+def _task_info_schema_from_queue_task(task: Any) -> TaskInfo:
+    """Convert an in-memory queue task into the public task schema."""
+    return TaskInfo(
+        task_id=task.task_id,
+        trace_id=_get_task_trace_id(task),
+        stock_code=task.stock_code,
+        stock_name=task.stock_name,
+        status=task.status.value,
+        progress=task.progress,
+        message=task.message,
+        report_type=task.report_type,
+        created_at=task.created_at.isoformat(),
+        started_at=task.started_at.isoformat() if task.started_at else None,
+        completed_at=task.completed_at.isoformat() if task.completed_at else None,
+        error=task.error,
+        original_query=task.original_query,
+        selection_source=task.selection_source,
+        analysis_phase=task.analysis_phase,
+        skills=getattr(task, "skills", None),
+    )
+
+
 def _market_review_lock_path(config: Config) -> Path:
     return market_review_lock_path(config)
 
@@ -204,11 +226,6 @@ def _resolve_and_normalize_input(raw_value: str) -> str:
 
     if is_code_like(text):
         return resolve_index_stock_code_for_analysis(text)
-
-    if text.isdigit() and len(text) == 4:
-        resolved_index_code = resolve_index_stock_code_for_analysis(text)
-        if resolved_index_code != canonical_stock_code(text):
-            return resolved_index_code
 
     if _is_obviously_invalid_analysis_input(text):
         raise _invalid_analysis_input_error()
@@ -336,6 +353,7 @@ def _handle_async_analysis_batch(
     notify = getattr(request, "notify", True)
     skills = getattr(request, "skills", None)
     analysis_phase = request.analysis_phase
+    analysis_mode = getattr(request, "analysis_mode", "basic")
     report_language = normalize_report_language(getattr(request, "report_language", None), default="")
 
     submit_kwargs = dict(
@@ -348,6 +366,8 @@ def _handle_async_analysis_batch(
         force_refresh=request.force_refresh,
         notify=notify,
     )
+    if analysis_mode != "basic":
+        submit_kwargs["analysis_mode"] = analysis_mode
     if report_language:
         submit_kwargs["report_language"] = report_language
     if skills is not None:
@@ -363,6 +383,7 @@ def _handle_async_analysis_batch(
             status="pending",
             message=f"分析任务已加入队列: {task.stock_code}",
             analysis_phase=task.analysis_phase,
+            analysis_mode=getattr(task, "analysis_mode", analysis_mode),
         )
         for task in accepted_tasks
     ]
@@ -397,6 +418,7 @@ def _handle_async_analysis_batch(
             status="pending",
             message=accepted[0].message,
             analysis_phase=accepted[0].analysis_phase,
+            analysis_mode=getattr(accepted[0], "analysis_mode", analysis_mode),
         )
         return JSONResponse(
             status_code=202,
@@ -439,6 +461,7 @@ def _handle_sync_analysis(
             send_notification=getattr(request, "notify", True),
             skills=getattr(request, "skills", None),
             analysis_phase=request.analysis_phase,
+            analysis_mode=getattr(request, "analysis_mode", "basic"),
             report_language=getattr(request, "report_language", None),
         )
 
@@ -589,27 +612,7 @@ def get_task_list(
     stats = task_queue.get_task_stats()
     
     # 转换为 Schema
-    task_infos = [
-        TaskInfo(
-            task_id=t.task_id,
-            trace_id=_get_task_trace_id(t),
-            stock_code=t.stock_code,
-            stock_name=t.stock_name,
-            status=t.status.value,
-            progress=t.progress,
-            message=t.message,
-            report_type=t.report_type,
-            created_at=t.created_at.isoformat(),
-            started_at=t.started_at.isoformat() if t.started_at else None,
-            completed_at=t.completed_at.isoformat() if t.completed_at else None,
-            error=t.error,
-            original_query=t.original_query,
-            selection_source=t.selection_source,
-            analysis_phase=t.analysis_phase,
-            skills=getattr(t, "skills", None),
-        )
-        for t in all_tasks
-    ]
+    task_infos = [_task_info_schema_from_queue_task(t) for t in all_tasks]
     
     return TaskListResponse(
         total=stats["total"],
@@ -617,6 +620,39 @@ def get_task_list(
         processing=stats["processing"],
         tasks=task_infos,
     )
+
+
+@router.post(
+    "/tasks/{task_id}/cancel",
+    response_model=TaskInfo,
+    responses={
+        200: {"description": "已请求终止任务"},
+        404: {"description": "任务不存在", "model": ErrorResponse},
+        409: {"description": "任务已结束，不能终止", "model": ErrorResponse},
+    },
+    summary="终止分析任务",
+    description="安全请求终止待执行或执行中的分析任务；不会删除历史报告、持仓、配置或任务记录。",
+)
+def cancel_analysis_task(task_id: str) -> TaskInfo:
+    """
+    Request cooperative cancellation for an active task.
+
+    This endpoint is intentionally non-destructive. It only changes task
+    lifecycle state and releases the duplicate-analysis lock when safe.
+    """
+    task_queue = get_task_queue()
+    existing = task_queue.get_task(task_id)
+    if not existing:
+        raise api_error(404, "not_found", f"任务 {task_id} 不存在或已过期")
+
+    if existing.status in (TaskStatusEnum.COMPLETED, TaskStatusEnum.FAILED, TaskStatusEnum.CANCELLED):
+        raise api_error(409, "task_not_active", "任务已经结束，不能终止；不会删除任何历史数据")
+
+    cancelled = task_queue.cancel_task(task_id)
+    if not cancelled:
+        raise api_error(404, "not_found", f"任务 {task_id} 不存在或已过期")
+
+    return _task_info_schema_from_queue_task(cancelled)
 
 
 # ============================================================
@@ -908,8 +944,12 @@ def _build_task_analysis_result(task: Any) -> AnalysisResultResponse:
     stock_code = payload.get("stock_code")
     query_id = payload.get("query_id")
     report_enriched = False
+    task_analysis_mode = _normalize_analysis_mode(getattr(task, "analysis_mode", None))
 
     if isinstance(report_data, dict) and stock_code and query_id:
+        meta = report_data.setdefault("meta", {})
+        if isinstance(meta, dict) and not meta.get("analysis_mode"):
+            meta["analysis_mode"] = task_analysis_mode
         context_snapshot, fundamental_snapshot = _load_sync_fundamental_sources(
             query_id=query_id,
             stock_code=stock_code,
@@ -1018,6 +1058,7 @@ def get_analysis_status(task_id: str) -> TaskStatus:
             original_query=task.original_query,
             selection_source=task.selection_source,
             analysis_phase=task.analysis_phase,
+            analysis_mode=getattr(task, "analysis_mode", None),
             skills=getattr(task, "skills", None),
         )
     
@@ -1055,6 +1096,7 @@ def get_analysis_status(task_id: str) -> TaskStatus:
                     market_review_payload=market_review_payload,
                     error=None,
                     stock_name=record.name,
+                    analysis_mode=None,
                 )
 
             model_used = normalize_model_used(
@@ -1069,6 +1111,7 @@ def get_analysis_status(task_id: str) -> TaskStatus:
             # Extract current_price / change_pct from context_snapshot
             skills = None
             context_snapshot = parse_json_field(getattr(record, 'context_snapshot', None))
+            analysis_mode = _extract_analysis_mode(raw_result, context_snapshot)
             analysis_context_pack_overview = extract_analysis_context_pack_overview(context_snapshot)
             market_phase_summary = _display_market_phase_summary(record.code, context_snapshot)
             api_context_snapshot = sanitize_context_snapshot_for_api(context_snapshot)
@@ -1091,11 +1134,7 @@ def get_analysis_status(task_id: str) -> TaskStatus:
                 context_snapshot=context_snapshot,
                 fallback_fundamental_payload=fallback_fundamental,
             )
-            has_board_details = (
-                bool(extracted_boards.get("belong_boards"))
-                or extracted_boards.get("sector_rankings") is not None
-                or extracted_boards.get("concept_rankings") is not None
-            )
+            has_board_details = bool(extracted_boards.get("belong_boards")) or extracted_boards.get("sector_rankings") is not None
             details = None
             if any(extracted_fundamental.values()) or has_board_details or context_snapshot is not None or analysis_context_pack_overview is not None:
                 details = ReportDetails(
@@ -1107,7 +1146,6 @@ def get_analysis_status(task_id: str) -> TaskStatus:
                     dividend_metrics=extracted_fundamental.get("dividend_metrics"),
                     belong_boards=extracted_boards.get("belong_boards"),
                     sector_rankings=extracted_boards.get("sector_rankings"),
-                    concept_rankings=extracted_boards.get("concept_rankings"),
                 )
 
             raw_dict = raw_result if isinstance(raw_result, dict) else {}
@@ -1126,6 +1164,7 @@ def get_analysis_status(task_id: str) -> TaskStatus:
                     stock_code=display_stock_code,
                     stock_name=stock_name,
                     report_type=getattr(record, 'report_type', None),
+                    analysis_mode=analysis_mode,
                     report_language=report_language,
                     created_at=record.created_at.isoformat() if record.created_at else None,
                     model_used=model_used,
@@ -1170,6 +1209,7 @@ def get_analysis_status(task_id: str) -> TaskStatus:
                     created_at=record.created_at.isoformat() if record.created_at else datetime.now().isoformat()
                 ),
                 error=None,
+                analysis_mode=analysis_mode,
                 skills=skills,
             )
 
@@ -1224,6 +1264,33 @@ def _stringify_report_strategy_value(value: Any) -> Optional[str]:
     return str(value)
 
 
+def _normalize_analysis_mode(value: Any) -> str:
+    mode = str(value or "").strip().lower()
+    if mode in {"deep", "full"}:
+        return "deep"
+    return "basic"
+
+
+def _extract_analysis_mode(raw_result: Any, context_snapshot: Any, meta_data: Optional[Dict[str, Any]] = None) -> str:
+    candidates = []
+    if isinstance(meta_data, dict):
+        candidates.extend([meta_data.get("analysis_mode"), meta_data.get("analysisMode")])
+    if isinstance(raw_result, dict):
+        candidates.extend([raw_result.get("analysis_mode"), raw_result.get("analysisMode")])
+    if isinstance(context_snapshot, dict):
+        candidates.extend([context_snapshot.get("analysis_mode"), context_snapshot.get("analysisMode")])
+        enhanced = context_snapshot.get("enhanced_context")
+        if isinstance(enhanced, dict):
+            candidates.extend([enhanced.get("analysis_mode"), enhanced.get("analysisMode")])
+    for candidate in candidates:
+        mode = str(candidate or "").strip().lower()
+        if mode in {"deep", "full"}:
+            return "deep"
+        if mode == "basic":
+            return "basic"
+    return "basic"
+
+
 def _build_analysis_report(
         report_data: Dict[str, Any],
         query_id: str,
@@ -1250,6 +1317,8 @@ def _build_analysis_report(
     summary_data = report_data.get("summary", {})
     strategy_data = report_data.get("strategy", {})
     details_data = report_data.get("details", {})
+    raw_result_data = details_data.get("raw_result") if isinstance(details_data.get("raw_result"), dict) else {}
+    analysis_mode = _extract_analysis_mode(raw_result_data, context_snapshot, meta_data)
     report_language = normalize_report_language(
         meta_data.get("report_language")
         or (context_snapshot or {}).get("report_language")
@@ -1283,6 +1352,7 @@ def _build_analysis_report(
         stock_code=display_stock_code,
         stock_name=localized_stock_name,
         report_type=meta_data.get("report_type", "detailed"),
+        analysis_mode=analysis_mode,
         report_language=report_language,
         created_at=meta_data.get("created_at", datetime.now().isoformat()),
         current_price=current_price,
@@ -1291,7 +1361,6 @@ def _build_analysis_report(
         market_phase_summary=market_phase_summary,
     )
 
-    raw_result_data = details_data.get("raw_result") if isinstance(details_data.get("raw_result"), dict) else {}
     action_fields = build_action_fields(
         operation_advice=(
             raw_result_data.get("operation_advice")
@@ -1333,11 +1402,7 @@ def _build_analysis_report(
     analysis_context_pack_overview = extract_analysis_context_pack_overview(context_snapshot)
     api_context_snapshot = sanitize_context_snapshot_for_api(context_snapshot)
     details = None
-    has_board_details = (
-        bool(extracted_boards.get("belong_boards"))
-        or extracted_boards.get("sector_rankings") is not None
-        or extracted_boards.get("concept_rankings") is not None
-    )
+    has_board_details = bool(extracted_boards.get("belong_boards")) or extracted_boards.get("sector_rankings") is not None
     if details_data or any(extracted_fundamental.values()) or has_board_details or context_snapshot is not None or analysis_context_pack_overview is not None:
         details = ReportDetails(
             news_content=details_data.get("news_summary") or details_data.get("news_content"),
@@ -1348,7 +1413,6 @@ def _build_analysis_report(
             dividend_metrics=extracted_fundamental.get("dividend_metrics"),
             belong_boards=extracted_boards.get("belong_boards"),
             sector_rankings=extracted_boards.get("sector_rankings"),
-            concept_rankings=extracted_boards.get("concept_rankings"),
         )
 
     return AnalysisReport(

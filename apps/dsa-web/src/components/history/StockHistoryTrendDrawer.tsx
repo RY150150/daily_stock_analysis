@@ -27,6 +27,7 @@ interface StockHistoryTrendDrawerProps {
   onRangeChange: (range: StockHistoryRange) => void;
   onLoadMore: () => void;
   onSelectRecord: (recordId: number) => void;
+  onDeleteRecord?: (recordId: number) => Promise<void> | void;
   onRetry: () => void;
 }
 
@@ -184,11 +185,13 @@ export const StockHistoryTrendDrawer: React.FC<StockHistoryTrendDrawerProps> = (
   onRangeChange,
   onLoadMore,
   onSelectRecord,
+  onDeleteRecord,
   onRetry,
 }) => {
   const { t } = useUiLanguage();
   const currentRecordId = report.meta.id;
   const [selectedRecordId, setSelectedRecordId] = useState(currentRecordId);
+  const [deletingRecordId, setDeletingRecordId] = useState<number | null>(null);
   const actionLabels = useMemo(() => buildDecisionActionLabelMap(t), [t]);
   const summary = useMemo(
     () => summarizeView(items, report, t, actionLabels, currentRecordId),
@@ -366,6 +369,7 @@ export const StockHistoryTrendDrawer: React.FC<StockHistoryTrendDrawerProps> = (
                           {formatModelName(item.modelUsed, t)}
                         </td>
                         <td className="px-3 py-3">
+                          <div className="flex flex-wrap gap-1.5">
                           <button
                             type="button"
                             className="rounded-lg border border-primary/35 bg-primary/8 px-2.5 py-1 text-xs font-medium text-primary transition-colors hover:bg-primary/14"
@@ -377,6 +381,28 @@ export const StockHistoryTrendDrawer: React.FC<StockHistoryTrendDrawerProps> = (
                           >
                             {t('stockTrend.report')}
                           </button>
+                          {onDeleteRecord ? (
+                            <button
+                              type="button"
+                              className="rounded-lg border border-danger/35 bg-danger/8 px-2.5 py-1 text-xs font-medium text-danger transition-colors hover:bg-danger/14 disabled:cursor-wait disabled:opacity-60"
+                              disabled={deletingRecordId !== null}
+                              onClick={async (event) => {
+                                event.stopPropagation();
+                                if (!window.confirm(`确认删除 ${formatHistoryTime(item.createdAt)} 的历史分析记录吗？`)) {
+                                  return;
+                                }
+                                setDeletingRecordId(item.id);
+                                try {
+                                  await onDeleteRecord(item.id);
+                                } finally {
+                                  setDeletingRecordId(null);
+                                }
+                              }}
+                            >
+                              {deletingRecordId === item.id ? t('common.deleting') : t('common.delete')}
+                            </button>
+                          ) : null}
+                          </div>
                         </td>
                       </tr>
                     );

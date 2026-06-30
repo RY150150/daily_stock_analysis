@@ -39,18 +39,6 @@ from src.config import (
     resolve_litellm_wire_model,
     resolve_news_window_days,
 )
-from src.llm.hermes import (
-    HERMES_CHANNEL_NAME,
-    build_hermes_redaction_values,
-    canonicalize_hermes_model_ref,
-    filter_non_hermes_deployments,
-    hermes_blocked_route_candidates,
-    is_masked_secret_placeholder,
-    open_hermes_no_proxy_client,
-    route_deployment_origins,
-    route_has_hermes,
-    sanitize_hermes_error_text,
-)
 from src.llm.generation_params import apply_litellm_generation_params
 from src.llm.errors import call_litellm_with_param_recovery
 from src.llm.backend_registry import (
@@ -79,6 +67,7 @@ from src.llm.provider_cache import (
     filter_prompt_cache_telemetry,
 )
 from src.storage import persist_llm_usage
+from src.services.task_cancellation import TaskCancelledError
 from src.data.stock_mapping import STOCK_NAME_MAP
 from src.report_language import (
     get_signal_level,
@@ -124,6 +113,66 @@ def _normalize_risk_warning_values(value: Any) -> List[str]:
         return [text] if text else []
     text = str(value).strip()
     return [text] if text else []
+
+
+def _estimate_text_tokens(text: Any) -> int:
+    """Return a conservative display-only token estimate for missing provider usage."""
+    if text is None:
+        return 0
+    normalized = str(text)
+    if not normalized:
+        return 0
+    # Mixed Chinese/English prompts tend to land around 1 token per 2-4 chars.
+    # Use 3 chars/token as a conservative middle ground for audit visibility.
+    return max(1, int(math.ceil(len(normalized) / 3)))
+
+
+def _usage_has_provider_counts(usage: Any) -> bool:
+    if not isinstance(usage, dict):
+        return False
+    for key in (
+        "prompt_tokens",
+        "completion_tokens",
+        "total_tokens",
+        "normalized_prompt_tokens",
+        "normalized_completion_tokens",
+        "normalized_total_tokens",
+    ):
+        value = usage.get(key)
+        if isinstance(value, bool):
+            continue
+        if isinstance(value, (int, float)) and value > 0:
+            return True
+    return False
+
+
+def _with_estimated_usage_if_missing(
+    usage: Any,
+    *,
+    prompt: str,
+    response_text: str,
+) -> Dict[str, Any]:
+    payload = dict(usage) if isinstance(usage, dict) else {}
+    if _usage_has_provider_counts(payload):
+        return payload
+    prompt_tokens = _estimate_text_tokens(prompt)
+    completion_tokens = _estimate_text_tokens(response_text)
+    total_tokens = prompt_tokens + completion_tokens
+    payload.update(
+        {
+            "prompt_tokens": prompt_tokens,
+            "completion_tokens": completion_tokens,
+            "total_tokens": total_tokens,
+            "normalized_prompt_tokens": prompt_tokens,
+            "normalized_completion_tokens": completion_tokens,
+            "normalized_total_tokens": total_tokens,
+            "cache_observation": payload.get("cache_observation") or "estimated_no_provider_usage",
+            "cache_capability": payload.get("cache_capability") or "unknown",
+            "cache_eligibility": payload.get("cache_eligibility") or "unknown",
+            "estimated_total_prompt_tokens": prompt_tokens,
+        }
+    )
+    return payload
 
 
 def _today_has_realtime_overlay(today: Any) -> bool:
@@ -276,9 +325,6 @@ class _AllModelsFailedError(Exception):
         self.last_usage = last_usage or {}
 
 
-from src.utils.data_processing import normalize_report_signal_attribution
-
-
 def check_content_integrity(
     result: "AnalysisResult",
     *,
@@ -287,10 +333,6 @@ def check_content_integrity(
     """
     Check mandatory fields for report content integrity.
     Returns (pass, missing_fields). Module-level for use by pipeline (agent weak mode).
-
-    Note:
-    - Required fields: missing → pass=False, added to missing_fields
-    - Optional fields (e.g., signal_attribution): missing → pass=True and are not added to missing_fields
     """
     missing: List[str] = []
 
@@ -1643,6 +1685,7 @@ class AnalysisResult:
 
     # ========== 模型标记（Issue #528）==========
     model_used: Optional[str] = None  # 分析使用的 LLM 模型（完整名，如 gemini/gemini-2.0-flash）
+    analysis_mode: str = "basic"  # 分析模式：basic(普通分析) / deep(深度分析)
 
     # ========== 历史对比（Report Engine P0）==========
     query_id: Optional[str] = None  # 本次分析 query_id，用于历史对比时排除本次记录
@@ -1688,6 +1731,7 @@ class AnalysisResult:
             'current_price': self.current_price,
             'change_pct': self.change_pct,
             'model_used': self.model_used,
+            'analysis_mode': self.analysis_mode,
         }
 
     def get_core_conclusion(self) -> str:
@@ -1888,15 +1932,6 @@ class GeminiAnalyzer:
             "next_check_time": "下一次检查点或市场本地时间",
             "confidence_reason": "置信度理由，说明阶段和数据质量限制",
             "data_limitations": ["阶段或数据质量限制1", "阶段或数据质量限制2"]
-        },
-
-        "signal_attribution": {
-            "technical_indicators": 技术指标贡献度(0-100),
-            "news_sentiment": 新闻舆情贡献度(0-100),
-            "fundamentals": 基本面贡献度(0-100),
-            "market_conditions": 市场环境贡献度(0-100),
-            "strongest_bullish_signal": "最强看多信号名称",
-            "strongest_bearish_signal": "最强看空信号名称"
         }
     },
 
@@ -1966,7 +2001,6 @@ class GeminiAnalyzer:
 - 只有在接近支撑确认或有效突破压力，且资金流/量价配合时，才能给出买入；接近压力且资金流出时不得追买。
 - 只有在跌破关键支撑、主力资金持续流出或风险显著放大时，才能给出卖出/减仓。
 - 必须输出 `dashboard.phase_decision` 七字段；盘中/午休/临近收盘要给出当前动作、观察条件和下一次检查点。
-- 建议输出可选展示字段 `dashboard.signal_attribution` 六字段；解释推荐理由的构成，包括技术指标、新闻舆情、基本面、市场环境的贡献度，以及最强看多/看空信号。
 - 盘前、非交易日或未知阶段不得伪造今日盘中走势；quote/daily_bars/technical 存在 stale、fallback、missing、fetch_failed、partial 或 estimated 时，`confidence_level` 不得为高。"""
 
     SYSTEM_PROMPT = """你是一位{market_placeholder}投资分析师，负责生成专业的【决策仪表盘】分析报告。
@@ -2068,15 +2102,6 @@ class GeminiAnalyzer:
             "next_check_time": "下一次检查点或市场本地时间",
             "confidence_reason": "置信度理由，说明阶段和数据质量限制",
             "data_limitations": ["阶段或数据质量限制1", "阶段或数据质量限制2"]
-        },
-
-        "signal_attribution": {
-            "technical_indicators": 技术指标贡献度(0-100),
-            "news_sentiment": 新闻舆情贡献度(0-100),
-            "fundamentals": 基本面贡献度(0-100),
-            "market_conditions": 市场环境贡献度(0-100),
-            "strongest_bullish_signal": "最强看多信号名称",
-            "strongest_bearish_signal": "最强看空信号名称"
         }
     },
 
@@ -2143,7 +2168,6 @@ class GeminiAnalyzer:
 - 只有在接近支撑确认或有效突破压力，且资金流/量价配合时，才能给出买入；接近压力且资金流出时不得追买。
 - 只有在跌破关键支撑、主力资金持续流出或风险显著放大时，才能给出卖出/减仓。
 - 必须输出 `dashboard.phase_decision` 七字段；盘中/午休/临近收盘要给出当前动作、观察条件和下一次检查点。
-- 建议输出可选展示字段 `dashboard.signal_attribution` 六字段；解释推荐理由的构成，包括技术指标、新闻舆情、基本面、市场环境的贡献度，以及最强看多/看空信号。
 - 盘前、非交易日或未知阶段不得伪造今日盘中走势；quote/daily_bars/technical 存在 stale、fallback、missing、fetch_failed、partial 或 estimated 时，`confidence_level` 不得为高。"""
 
     TEXT_SYSTEM_PROMPT = """你是一位专业的股票分析助手。
@@ -2328,9 +2352,6 @@ class GeminiAnalyzer:
     def _init_litellm(self) -> None:
         """Initialize litellm Router from channels / YAML / legacy keys."""
         config = self._get_runtime_config()
-        if self._get_hermes_config_error(config) is not None:
-            logger.error("Analyzer LLM: Hermes channel configuration blocks legacy fallback")
-            return
         litellm_model = config.litellm_model
         if not litellm_model:
             backend_id = ""
@@ -2352,23 +2373,9 @@ class GeminiAnalyzer:
         # --- Channel / YAML path: build Router from pre-built model_list ---
         if self._has_channel_config(config):
             model_list = config.llm_model_list
-            if self._get_mixed_hermes_route_error(config, litellm_model) is not None:
-                self._litellm_available = False
-                logger.error("Analyzer LLM: mixed Hermes/non-Hermes route requires deployment-level no-proxy support")
-                return
-            router_model_list = model_list
-            if route_has_hermes(model_list, litellm_model):
-                # Hermes-only routes are dispatched directly with a request-scoped
-                # no-proxy OpenAI client. Keeping them out of Router prevents the
-                # default proxy-aware transport from seeing the Hermes bearer key.
-                router_model_list = filter_non_hermes_deployments(model_list)
-                if not router_model_list:
-                    self._litellm_available = True
-                    logger.info("Analyzer LLM: Hermes-only route will use direct no-proxy completion")
-                    return
             try:
                 self._router = Router(
-                    model_list=router_model_list,
+                    model_list=model_list,
                     routing_strategy="simple-shuffle",
                     num_retries=2,
                 )
@@ -2381,7 +2388,7 @@ class GeminiAnalyzer:
                 ))
                 logger.info(
                     f"Analyzer LLM: Router initialized from channels/YAML — "
-                    f"{len(router_model_list)} deployment(s), models: {unique_models}"
+                    f"{len(model_list)} deployment(s), models: {unique_models}"
                 )
                 return
 
@@ -2471,14 +2478,6 @@ class GeminiAnalyzer:
         """Return a structured backend config error, if the backend cannot run."""
         try:
             backend_id, _fallback_backend_id = self._resolve_generation_backend_config()
-            config = self._get_runtime_config()
-            hermes_error = self._get_hermes_config_error(config)
-            if hermes_error is not None:
-                return hermes_error
-            for model in [getattr(config, "litellm_model", "")] + list(getattr(config, "litellm_fallback_models", []) or []):
-                mixed_error = self._get_mixed_hermes_route_error(config, model)
-                if mixed_error is not None:
-                    return mixed_error
             if backend_id == CODEX_CLI_BACKEND_ID:
                 backend = self._get_generation_backend(backend_id)
                 get_config_error = getattr(backend, "get_config_error", None)
@@ -2487,113 +2486,6 @@ class GeminiAnalyzer:
         except GenerationError as exc:
             return exc
         return None
-
-    def _get_hermes_config_error(self, config: Config) -> Optional[GenerationError]:
-        issues = list(getattr(config, "llm_channel_config_issues", []) or [])
-        if not getattr(config, "llm_blocks_legacy_fallback", False) or not issues:
-            return None
-        blocked_routes = set(getattr(config, "llm_blocked_hermes_routes", []) or [])
-        selected_models = [
-            ("LITELLM_MODEL", getattr(config, "litellm_model", "") or ""),
-            *[
-                ("LITELLM_FALLBACK_MODELS", fallback_model)
-                for fallback_model in list(getattr(config, "litellm_fallback_models", []) or [])
-            ],
-        ]
-        selected_blocked_route = ""
-        selected_field = ""
-        for field_name, model in selected_models:
-            raw_model = str(model or "").strip()
-            if not raw_model:
-                continue
-            candidates = hermes_blocked_route_candidates(raw_model)
-            candidates.add(raw_model)
-            try:
-                candidates.add(canonicalize_hermes_model_ref(raw_model).route_model)
-            except (TypeError, ValueError) as exc:
-                logger.debug("Failed to canonicalize selected Hermes route candidate %r: %s", raw_model, exc)
-            matched = candidates & blocked_routes
-            if matched:
-                selected_blocked_route = sorted(matched)[0]
-                selected_field = field_name
-                break
-        if blocked_routes and not selected_blocked_route and getattr(config, "llm_model_list", None):
-            return None
-        first = issues[0]
-        code = (
-            "explicit_hermes_route_invalid"
-            if selected_blocked_route
-            else first.get("code", "invalid_hermes_channel")
-        )
-        return GenerationError(
-            error_code=GenerationErrorCode.UNSAFE_CONFIG,
-            stage="configuration",
-            retryable=False,
-            fallbackable=False,
-            backend=LITELLM_BACKEND_ID,
-            provider=HERMES_CHANNEL_NAME,
-            details={
-                "field": selected_field or first.get("field", "LLM_HERMES_API_KEY"),
-                "code": code,
-                "reason": code,
-                "message": first.get("message", "Hermes channel configuration is invalid"),
-                "issues": issues,
-                "route_name": selected_blocked_route or None,
-            },
-        )
-
-    def _get_mixed_hermes_route_error(self, config: Config, model: str) -> Optional[GenerationError]:
-        if not model:
-            return None
-        origins = route_deployment_origins(getattr(config, "llm_model_list", []) or [], model)
-        if not origins.is_mixed:
-            return None
-        return GenerationError(
-            error_code=GenerationErrorCode.UNSAFE_CONFIG,
-            stage="configuration",
-            retryable=False,
-            fallbackable=False,
-            backend=LITELLM_BACKEND_ID,
-            provider=HERMES_CHANNEL_NAME,
-            details={
-                "field": "LLM_CHANNELS",
-                "code": "mixed_hermes_route_unsupported",
-                "reason": "router_deployment_no_proxy_unavailable",
-                "route_name": model,
-            },
-        )
-
-    def _hermes_redaction_values_for_model(self, config: Config, model: str = "") -> set[str]:
-        redactions: set[str] = set()
-        deployments = list(getattr(config, "llm_model_list", []) or [])
-        selected_deployments = deployments
-        if model:
-            origins = route_deployment_origins(deployments, model)
-            selected_deployments = list(origins.hermes_deployments or [])
-            if not selected_deployments and not origins.has_hermes:
-                return redactions
-        for deployment in selected_deployments:
-            if not isinstance(deployment, dict):
-                continue
-            if not route_has_hermes([deployment], str(deployment.get("model_name") or "")):
-                continue
-            params = deployment.get("litellm_params") or {}
-            if isinstance(params, dict):
-                redactions.update(build_hermes_redaction_values(params.get("api_key")))
-        return redactions
-
-    def _sanitize_hermes_exception_text(
-        self,
-        exc: Any,
-        *,
-        config: Optional[Config] = None,
-        model: str = "",
-    ) -> str:
-        runtime_config = config or self._get_runtime_config()
-        redactions = self._hermes_redaction_values_for_model(runtime_config, model)
-        if not redactions:
-            return str(exc)
-        return sanitize_hermes_error_text(exc, redaction_values=redactions)
 
     def _dispatch_litellm_completion(
         self,
@@ -2605,26 +2497,6 @@ class GeminiAnalyzer:
         router_model_names: set[str],
     ) -> Any:
         """Dispatch a LiteLLM completion through router or direct fallback."""
-        origins = route_deployment_origins(config.llm_model_list, model)
-        if origins.is_mixed:
-            raise RuntimeError("Hermes/non-Hermes mixed generation route is not supported without deployment-level no-proxy client support")
-        if origins.is_hermes_only:
-            deployment = origins.hermes_deployments[0]
-            params = dict(deployment.get("litellm_params") or {})
-            api_key = str(params.get("api_key") or "").strip()
-            base_url = str(params.get("api_base") or "").strip()
-            if is_masked_secret_placeholder(api_key):
-                raise RuntimeError("Hermes API key is a masked placeholder and cannot be used for generation")
-            timeout = float(call_kwargs.get("timeout") or 30.0)
-            hermes_kwargs = dict(call_kwargs)
-            hermes_kwargs["model"] = str(params.get("model") or model)
-            hermes_kwargs["stream"] = False
-            hermes_kwargs.pop("api_key", None)
-            hermes_kwargs.pop("api_base", None)
-            with open_hermes_no_proxy_client(api_key=api_key, base_url=base_url, timeout=timeout) as client:
-                hermes_kwargs["client"] = client
-                return litellm.completion(**hermes_kwargs)
-
         wire_models = resolve_fallback_litellm_wire_models(model, config.llm_model_list)
         register_fallback_model_pricing(wire_models)
         effective_kwargs = dict(call_kwargs)
@@ -2829,9 +2701,6 @@ class GeminiAnalyzer:
         audit_context: Optional[Dict[str, Any]] = None,
     ) -> Tuple[str, str, Dict[str, Any]]:
         """Compatibility wrapper around the configured generation backend."""
-        preflight_error = self.get_generation_backend_config_error()
-        if preflight_error is not None and not self._can_use_generation_fallback(preflight_error):
-            raise preflight_error
         backend_id, fallback_backend_id = self._resolve_generation_backend_config()
         try:
             result = self._get_generation_backend(backend_id).generate(
@@ -2978,8 +2847,6 @@ class GeminiAnalyzer:
         effective_system_prompt = system_prompt or self.TEXT_SYSTEM_PROMPT
         router_model_names = set(get_configured_llm_models(config.llm_model_list))
         for model in models_to_try:
-            origins = route_deployment_origins(config.llm_model_list, model)
-            model_stream = bool(stream and not origins.has_hermes)
             recovery_model_list = config.llm_model_list
             legacy_router_model_list = getattr(self, "_legacy_router_model_list", None) or []
             if legacy_router_model_list and model == config.litellm_model and not use_channel_router:
@@ -3058,7 +2925,7 @@ class GeminiAnalyzer:
                 _stream_text: Optional[str] = None
                 _stream_usage: Dict[str, Any] = {}
 
-                if model_stream:
+                if stream:
                     try:
                         stream_response = call_litellm_with_param_recovery(
                             lambda kwargs: self._dispatch_litellm_completion(
@@ -3145,9 +3012,8 @@ class GeminiAnalyzer:
                 raise ValueError("LLM returned empty response")
 
             except Exception as e:
-                safe_error = self._sanitize_hermes_exception_text(e, config=config, model=model)
-                logger.warning("[LiteLLM] %s failed: %s", model, safe_error)
-                last_error = RuntimeError(safe_error) if safe_error != str(e) else e
+                logger.warning(f"[LiteLLM] {model} failed: {e}")
+                last_error = e
                 continue
 
         raise _AllModelsFailedError(
@@ -3223,6 +3089,8 @@ class GeminiAnalyzer:
                 return
             try:
                 progress_callback(progress, message)
+            except TaskCancelledError:
+                raise
             except Exception as exc:
                 logger.debug("[analyzer] progress callback skipped: %s", exc)
 
@@ -3459,16 +3327,22 @@ class GeminiAnalyzer:
                     )
                     break
 
-            if should_persist_usage_telemetry(llm_usage):
-                persist_llm_usage(llm_usage, model_used, call_type="analysis", stock_code=code)
+            # Always leave an audit row for completed stock-analysis LLM calls.
+            # Some OpenAI-compatible providers omit usage in streaming responses;
+            # skipping those rows makes the Usage page look like the call never happened.
+            usage_for_audit = _with_estimated_usage_if_missing(
+                llm_usage,
+                prompt=current_prompt,
+                response_text=response_text,
+            )
+            persist_llm_usage(usage_for_audit, model_used, call_type="analysis", stock_code=code)
 
             logger.info(f"[LLM解析] {name}({code}) 分析完成: {result.trend_prediction}, 评分 {result.sentiment_score}")
 
             return result
             
         except Exception as e:
-            safe_error = self._sanitize_hermes_exception_text(e)
-            logger.error("AI 分析 %s(%s) 失败: %s", name, code, safe_error)
+            logger.error(f"AI 分析 {name}({code}) 失败: {e}")
             return AnalysisResult(
                 code=code,
                 name=name,
@@ -3476,10 +3350,10 @@ class GeminiAnalyzer:
                 trend_prediction='Sideways' if report_language == "en" else '震荡',
                 operation_advice='Hold' if report_language == "en" else '持有',
                 confidence_level='Low' if report_language == "en" else '低',
-                analysis_summary=(f'Analysis failed: {safe_error[:100]}' if report_language == "en" else f'分析过程出错: {safe_error[:100]}'),
+                analysis_summary=(f'Analysis failed: {str(e)[:100]}' if report_language == "en" else f'分析过程出错: {str(e)[:100]}'),
                 risk_warning='Analysis failed. Please retry later or review manually.' if report_language == "en" else '分析失败，请稍后重试或手动分析',
                 success=False,
-                error_message=safe_error,
+                error_message=str(e),
                 model_used=None,
                 report_language=report_language,
             )
@@ -4278,8 +4152,6 @@ class GeminiAnalyzer:
 
             # 提取 dashboard 数据
             dashboard = data.get('dashboard', None)
-            # 归一化 signal_attribution（LLM 可能返回字符串/负数/总和≠100）
-            normalize_report_signal_attribution(dashboard)
 
             # 优先使用 AI 返回的股票名称（如果原名称无效或包含代码）
             ai_stock_name = data.get('stock_name')

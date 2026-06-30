@@ -7,7 +7,14 @@ import requests
 import json
 import uuid
 import logging
-from fake_useragent import UserAgent
+
+try:
+    from fake_useragent import UserAgent
+except Exception:  # pragma: no cover - exercised when optional package is absent
+    class UserAgent:  # type: ignore[no-redef]
+        @property
+        def random(self):
+            return "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"
 
 logger = logging.getLogger(__name__)
 

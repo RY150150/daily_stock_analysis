@@ -11,10 +11,12 @@
 
 from typing import Optional, List, Any, Dict, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field
 
 from api.v1.schemas.market_phase import MarketPhaseSummary
 from src.schemas.decision_action import DecisionAction
+
+AnalysisMode = Literal["basic", "deep"]
 
 
 class HistoryItem(BaseModel):
@@ -25,6 +27,7 @@ class HistoryItem(BaseModel):
     stock_code: str = Field(..., description="股票代码")
     stock_name: Optional[str] = Field(None, description="股票名称")
     report_type: Optional[str] = Field(None, description="报告类型")
+    analysis_mode: AnalysisMode = Field("basic", description="分析模式：basic(普通分析) / deep(深度分析)")
     trend_prediction: Optional[str] = Field(None, description="趋势预测")
     analysis_summary: Optional[str] = Field(None, description="分析摘要")
     sentiment_score: Optional[int] = Field(
@@ -132,6 +135,7 @@ class ReportMeta(BaseModel):
     stock_code: str = Field(..., description="股票代码")
     stock_name: Optional[str] = Field(None, description="股票名称")
     report_type: Optional[str] = Field(None, description="报告类型")
+    analysis_mode: AnalysisMode = Field("basic", description="分析模式：basic(普通分析) / deep(深度分析)")
     report_language: Optional[str] = Field(None, description="报告输出语言（zh/en）")
     created_at: Optional[str] = Field(None, description="创建时间")
     current_price: Optional[float] = Field(None, description="分析时股价")
@@ -260,20 +264,6 @@ class ReportDetails(BaseModel):
     dividend_metrics: Optional[Any] = Field(None, description="结构化分红指标（含 TTM 口径）")
     belong_boards: Optional[Any] = Field(None, description="关联板块列表")
     sector_rankings: Optional[Any] = Field(None, description="板块涨跌榜（结构 {top, bottom}）")
-    concept_rankings: Optional[Any] = Field(None, description="概念板块涨跌榜（结构 {top, bottom}）")
-
-    @model_validator(mode="after")
-    def populate_concept_rankings_from_context(self) -> "ReportDetails":
-        if self.concept_rankings is not None or self.context_snapshot is None:
-            return self
-        try:
-            from src.utils.data_processing import extract_board_detail_fields
-
-            extracted = extract_board_detail_fields(self.context_snapshot)
-            self.concept_rankings = extracted.get("concept_rankings")
-        except Exception:
-            self.concept_rankings = None
-        return self
 
 
 class AnalysisReport(BaseModel):

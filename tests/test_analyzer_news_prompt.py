@@ -78,6 +78,104 @@ class AnalyzerNewsPromptTestCase(unittest.TestCase):
             "bullish",
         )
 
+    def test_analyze_persists_usage_audit_row_when_provider_usage_missing(self) -> None:
+        analyzer = GeminiAnalyzer()
+        analyzer._config_override = SimpleNamespace(
+            gemini_request_delay=0,
+            report_language="zh",
+            litellm_model="openai/gpt-4o-mini",
+            litellm_fallback_models=[],
+            llm_model_list=[],
+            llm_temperature=0.2,
+            report_integrity_enabled=False,
+            report_integrity_retry=0,
+        )
+
+        from src.analyzer import AnalysisResult
+
+        parsed_result = AnalysisResult(
+            code="600519",
+            name="贵州茅台",
+            sentiment_score=80,
+            trend_prediction="看多",
+            operation_advice="持有",
+            analysis_summary="分析结果",
+        )
+
+        with patch.object(analyzer, "is_available", return_value=True), \
+             patch.object(analyzer, "_get_analysis_system_prompt", return_value="system"), \
+             patch.object(analyzer, "_get_skill_prompt_sections", return_value=("RSI skill raw", "Default skill policy", False)), \
+             patch.object(analyzer, "_format_prompt", return_value="prompt"), \
+             patch.object(analyzer, "_call_litellm", return_value=("{}", "openai/gpt-4o-mini", {})), \
+             patch.object(analyzer, "_parse_response", return_value=parsed_result), \
+             patch.object(analyzer, "_build_market_snapshot", return_value={}), \
+             patch("src.analyzer.persist_llm_usage") as mock_usage:
+            result = analyzer.analyze({"code": "600519", "stock_name": "贵州茅台"})
+
+        self.assertEqual(result.analysis_summary, "分析结果")
+        mock_usage.assert_called_once()
+        usage_payload, model = mock_usage.call_args.args
+        self.assertEqual(model, "openai/gpt-4o-mini")
+        self.assertGreater(usage_payload["prompt_tokens"], 0)
+        self.assertGreater(usage_payload["completion_tokens"], 0)
+        self.assertGreater(usage_payload["total_tokens"], 0)
+        self.assertEqual(usage_payload["cache_observation"], "estimated_no_provider_usage")
+        self.assertEqual(mock_usage.call_args.kwargs, {"call_type": "analysis", "stock_code": "600519"})
+
+    def test_analysis_usage_estimates_when_provider_reports_zero_token_payload(self) -> None:
+        with patch.object(GeminiAnalyzer, "_init_litellm", return_value=None):
+            analyzer = GeminiAnalyzer()
+        analyzer._config_override = SimpleNamespace(
+            gemini_request_delay=0,
+            report_language="zh",
+            litellm_model="openai/gpt-4o-mini",
+            litellm_fallback_models=[],
+            llm_model_list=[],
+            llm_temperature=0.2,
+            report_integrity_enabled=False,
+            report_integrity_retry=0,
+        )
+
+        from src.analyzer import AnalysisResult
+
+        parsed_result = AnalysisResult(
+            code="600519",
+            name="贵州茅台",
+            sentiment_score=80,
+            trend_prediction="看多",
+            operation_advice="持有",
+            analysis_summary="分析结果",
+        )
+        zero_usage = {
+            "prompt_tokens": 0,
+            "completion_tokens": 0,
+            "total_tokens": 0,
+            "normalized_prompt_tokens": 0,
+            "normalized_completion_tokens": 0,
+            "normalized_total_tokens": 0,
+            "provider_usage_json": '{"prompt_tokens":0,"completion_tokens":0,"total_tokens":0}',
+        }
+
+        with patch.object(analyzer, "is_available", return_value=True), \
+             patch.object(analyzer, "_get_analysis_system_prompt", return_value="system"), \
+             patch.object(analyzer, "_get_skill_prompt_sections", return_value=("RSI skill raw", "Default skill policy", False)), \
+             patch.object(analyzer, "_format_prompt", return_value="prompt"), \
+             patch.object(analyzer, "_call_litellm", return_value=("分析结果", "openai/gpt-4o-mini", zero_usage)), \
+             patch.object(analyzer, "_parse_response", return_value=parsed_result), \
+             patch.object(analyzer, "_build_market_snapshot", return_value={}), \
+             patch("src.analyzer.persist_llm_usage") as mock_usage:
+            analyzer.analyze({"code": "600519", "stock_name": "贵州茅台"})
+
+        usage_payload, _model = mock_usage.call_args.args
+        self.assertGreater(usage_payload["prompt_tokens"], 0)
+        self.assertGreater(usage_payload["completion_tokens"], 0)
+        self.assertGreater(usage_payload["total_tokens"], 0)
+        self.assertEqual(usage_payload["cache_observation"], "estimated_no_provider_usage")
+        self.assertEqual(
+            usage_payload["provider_usage_json"],
+            '{"prompt_tokens":0,"completion_tokens":0,"total_tokens":0}',
+        )
+
     def test_analysis_prompt_resolves_shared_skill_prompt_state_by_default(self) -> None:
         with patch.object(GeminiAnalyzer, "_init_litellm", return_value=None):
             analyzer = GeminiAnalyzer()

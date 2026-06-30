@@ -3178,11 +3178,20 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
     ) -> List[Dict[str, Any]]:
         """Return recent LLM usage audit rows between from_dt and to_dt.
 
-        Each row contains id, call_type, model, stock_code, prompt_tokens,
-        completion_tokens, total_tokens, and called_at. Results are ordered by
+        Each row contains id, call_type, model, stock_code, stock_name,
+        prompt_tokens, completion_tokens, total_tokens, and called_at. Results are ordered by
         newest call first, and limit is clamped to the public API range.
         """
         normalized_limit = max(1, min(int(limit or 50), 200))
+        latest_name_subq = (
+            select(
+                AnalysisHistory.code.label("stock_code"),
+                func.max(AnalysisHistory.id).label("latest_history_id"),
+            )
+            .where(AnalysisHistory.code != "MARKET")
+            .group_by(AnalysisHistory.code)
+            .subquery()
+        )
         with self.session_scope() as session:
             rows = session.execute(
                 select(
@@ -3190,10 +3199,19 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
                     LLMUsage.call_type,
                     LLMUsage.model,
                     LLMUsage.stock_code,
+                    AnalysisHistory.name.label("stock_name"),
                     LLMUsage.prompt_tokens,
                     LLMUsage.completion_tokens,
                     LLMUsage.total_tokens,
                     LLMUsage.called_at,
+                )
+                .outerjoin(
+                    latest_name_subq,
+                    LLMUsage.stock_code == latest_name_subq.c.stock_code,
+                )
+                .outerjoin(
+                    AnalysisHistory,
+                    AnalysisHistory.id == latest_name_subq.c.latest_history_id,
                 )
                 .where(
                     and_(
@@ -3211,6 +3229,7 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
                 "call_type": r.call_type,
                 "model": r.model,
                 "stock_code": r.stock_code,
+                "stock_name": r.stock_name,
                 "prompt_tokens": r.prompt_tokens,
                 "completion_tokens": r.completion_tokens,
                 "total_tokens": r.total_tokens,

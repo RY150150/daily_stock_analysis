@@ -74,6 +74,7 @@ from src.services.run_diagnostics import (
 )
 from src.services.decision_signal_extractor import extract_and_persist_from_analysis_result
 from src.services.decision_signal_summary import summarize_decision_signal
+from src.services.task_cancellation import TaskCancelledError
 from src.enums import ReportType
 from src.stock_analyzer import StockTrendAnalyzer, TrendAnalysisResult
 from src.core.trading_calendar import (
@@ -185,6 +186,7 @@ class StockAnalysisPipeline:
         portfolio_context: Optional[Dict[str, Any]] = None,
         daily_market_context_enabled: Optional[bool] = None,
         daily_market_context_allow_generate: bool = True,
+        analysis_mode: str = "basic",
     ):
         """
         初始化调度器
@@ -205,6 +207,8 @@ class StockAnalysisPipeline:
         self.progress_callback = progress_callback
         self.analysis_skills = list(analysis_skills) if analysis_skills is not None else None
         self.analysis_phase = analysis_phase or "auto"
+        normalized_analysis_mode = str(analysis_mode or "basic").strip().lower()
+        self.analysis_mode = "deep" if normalized_analysis_mode in {"deep", "full"} else "basic"
         self.portfolio_context = dict(portfolio_context) if isinstance(portfolio_context, dict) else None
         self.daily_market_context_enabled = (
             bool(getattr(self.config, "daily_market_context_enabled", True))
@@ -215,15 +219,13 @@ class StockAnalysisPipeline:
         
         # 初始化各模块
         self.db = get_db()
-        self.fetcher_manager = DataFetcherManager()
+        self.fetcher_manager = DataFetcherManager(config=self.config)
         # 不再单独创建 akshare_fetcher，统一使用 fetcher_manager 获取增强数据
         self.trend_analyzer = StockTrendAnalyzer()  # 技术分析器
         self.analyzer = GeminiAnalyzer(config=self.config, skills=self.analysis_skills)
         self.notifier = NotificationService(source_message=source_message)
         self._single_stock_notify_lock = threading.Lock()
         self._daily_market_context_service_lock = threading.Lock()
-        self._concept_rankings_cache_lock = threading.Lock()
-        self._concept_rankings_cache: Dict[str, Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]] = {}
         
         # 初始化搜索服务（可选，初始化失败不应阻断主分析流程）
         try:
@@ -284,6 +286,8 @@ class StockAnalysisPipeline:
             return
         try:
             callback(progress, message)
+        except TaskCancelledError:
+            raise
         except Exception as exc:
             query_id = getattr(self, "query_id", None)
             logger.warning(
@@ -770,6 +774,7 @@ class StockAnalysisPipeline:
                     result.fundamental_context = fundamental_context
                 result.market_phase_summary = market_phase_summary
                 result.analysis_context_pack_overview = analysis_context_pack_overview
+                result.analysis_mode = self.analysis_mode
                 self._refresh_decision_action_for_final_result(
                     result,
                     report_type=report_type.value,
@@ -1071,10 +1076,6 @@ class StockAnalysisPipeline:
         existing_boards = enriched_context.get("belong_boards")
         if isinstance(existing_boards, list):
             enriched_context["belong_boards"] = list(existing_boards)
-            market = enriched_context.get("market")
-            if not isinstance(market, str) or not market.strip():
-                market = get_market_for_stock(normalize_stock_code(code))
-            self._attach_concept_rankings_to_fundamental_context(code, enriched_context, market)
             return enriched_context
 
         boards_block = enriched_context.get("boards")
@@ -1106,70 +1107,7 @@ class StockAnalysisPipeline:
             logger.debug("%s attach belong_boards failed (fail-open): %s", code, e)
 
         enriched_context["belong_boards"] = boards
-        self._attach_concept_rankings_to_fundamental_context(code, enriched_context, market)
         return enriched_context
-
-    def _attach_concept_rankings_to_fundamental_context(
-        self,
-        code: str,
-        enriched_context: Dict[str, Any],
-        market: str,
-    ) -> None:
-        """Attach concept/theme rankings for A-share related-board signals."""
-        if market != "cn" or isinstance(enriched_context.get("concept_boards"), dict):
-            return
-
-        top_concepts, bottom_concepts = self._get_concept_rankings_for_market(market)
-
-        if top_concepts or bottom_concepts:
-            enriched_context["concept_boards"] = {
-                "status": "ok" if top_concepts and bottom_concepts else "partial",
-                "data": {
-                    "top": top_concepts,
-                    "bottom": bottom_concepts,
-                },
-            }
-
-    def _get_concept_rankings_for_market(
-        self,
-        market: str,
-    ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
-        """Fetch market-wide concept rankings once per pipeline run."""
-        if market != "cn":
-            return [], []
-
-        cache = getattr(self, "_concept_rankings_cache", None)
-        if not isinstance(cache, dict):
-            cache = {}
-            self._concept_rankings_cache = cache
-
-        lock = getattr(self, "_concept_rankings_cache_lock", None)
-        if lock is None:
-            lock = threading.Lock()
-            self._concept_rankings_cache_lock = lock
-
-        with lock:
-            if market in cache:
-                top_concepts, bottom_concepts = cache[market]
-                return list(top_concepts), list(bottom_concepts)
-
-            top_concepts: List[Dict[str, Any]] = []
-            bottom_concepts: List[Dict[str, Any]] = []
-            try:
-                fetch_rankings = getattr(self.fetcher_manager, "get_concept_rankings", None)
-                if callable(fetch_rankings):
-                    rankings = fetch_rankings(5)
-                    if isinstance(rankings, tuple) and len(rankings) == 2:
-                        raw_top, raw_bottom = rankings
-                        if isinstance(raw_top, list):
-                            top_concepts = list(raw_top)
-                        if isinstance(raw_bottom, list):
-                            bottom_concepts = list(raw_bottom)
-            except Exception as e:
-                logger.debug("attach concept_rankings failed (fail-open): %s", e)
-
-            cache[market] = (top_concepts, bottom_concepts)
-            return list(top_concepts), list(bottom_concepts)
 
     def _ensure_agent_history(self, code: str, min_days: int = 240) -> None:
         """Ensure at least *min_days* of K-line history is in DB for agent tools."""
@@ -1408,6 +1346,7 @@ class StockAnalysisPipeline:
                     result.fundamental_context = fundamental_context
                 result.market_phase_summary = market_phase_summary
                 result.analysis_context_pack_overview = analysis_context_pack_overview
+                result.analysis_mode = self.analysis_mode
                 self._refresh_decision_action_for_final_result(
                     result,
                     report_type=report_type.value,
@@ -2326,6 +2265,7 @@ class StockAnalysisPipeline:
             "news_content": news_content,
             "realtime_quote_raw": self._safe_to_dict(realtime_quote),
             "chip_distribution_raw": self._safe_to_dict(chip_data),
+            "analysis_mode": self.analysis_mode,
         }
         if news_content is not None:
             snapshot["news_retrieval_content"] = news_content
@@ -2375,7 +2315,6 @@ class StockAnalysisPipeline:
                 query_source=getattr(self, "query_source", None) or "system",
                 report_type=report_type,
                 portfolio_context=portfolio_context,
-                profile_source="auto_default",
             )
             if isinstance(signal_result, dict):
                 summary = summarize_decision_signal(signal_result.get("item"))
@@ -2822,6 +2761,9 @@ class StockAnalysisPipeline:
             
             return result
             
+        except TaskCancelledError as e:
+            logger.info(f"[{code}] 分析任务已终止: {e}")
+            raise
         except Exception as e:
             # 捕获所有异常，确保单股失败不影响整体
             logger.exception(f"[{code}] 处理过程发生未知异常: {e}")
@@ -2878,15 +2820,6 @@ class StockAnalysisPipeline:
         # === 批量预取实时行情（优化：避免每只股票都触发全量拉取）===
         # 只有股票数量 >= 5 时才进行预取，少量股票直接逐个查询更高效
         if len(stock_codes) >= 5:
-            daily_prefetch_count = self.fetcher_manager.prefetch_daily_klines(stock_codes, days=30)
-            if daily_prefetch_count > 0:
-                logger.info(
-                    "[prefetch] component=daily_kline_prefetch action=complete "
-                    "provider=TickFlowFetcher cached=%d stock_count=%d",
-                    daily_prefetch_count,
-                    len(stock_codes),
-                )
-
             prefetch_count = self.fetcher_manager.prefetch_realtime_quotes(stock_codes)
             if prefetch_count > 0:
                 logger.info(f"已启用批量预取架构：一次拉取全市场数据，{len(stock_codes)} 只股票共享缓存")

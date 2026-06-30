@@ -31,6 +31,7 @@ class UsageCallRecord(BaseModel):
     call_type: str
     model: str
     stock_code: Optional[str] = None
+    stock_name: Optional[str] = None
     prompt_tokens: int
     completion_tokens: int
     total_tokens: int

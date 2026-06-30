@@ -80,23 +80,6 @@ type PortfolioSignalLookupResult = {
   error: string | null;
 };
 
-type PortfolioPageLanguage = 'zh' | 'en';
-
-const PORTFOLIO_LIMITATION_LABELS: Record<string, Record<PortfolioPageLanguage, string>> = {
-  realtime_quote_best_effort: {
-    zh: '实时行情为尽力获取',
-    en: 'Realtime quotes are best-effort',
-  },
-  fx_and_cost_basis_partial: {
-    zh: '汇率与成本基础为部分口径',
-    en: 'FX and cost basis are partial',
-  },
-  sector_and_risk_metrics_limited: {
-    zh: '行业与风险指标覆盖有限',
-    en: 'Sector and risk metrics are limited',
-  },
-};
-
 type PendingDelete =
   | { eventType: 'trade'; id: number; message: string }
   | { eventType: 'cash'; id: number; message: string }
@@ -129,12 +112,8 @@ function isNewerSignal(left: DecisionSignalItem | undefined, right: DecisionSign
   return getSignalTime(right) > getSignalTime(left);
 }
 
-function formatPortfolioLimitation(limitation: string, language: PortfolioPageLanguage): string {
-  return PORTFOLIO_LIMITATION_LABELS[limitation]?.[language] ?? limitation;
-}
-
-const DECISION_SIGNAL_MARKETS = new Set<DecisionSignalMarket>(['cn', 'hk', 'us', 'jp', 'kr', 'tw']);
-type PortfolioAccountMarket = 'cn' | 'hk' | 'us' | 'jp' | 'kr' | 'tw';
+const DECISION_SIGNAL_MARKETS = new Set<DecisionSignalMarket>(['cn', 'hk', 'us', 'jp', 'kr']);
+type PortfolioAccountMarket = 'cn' | 'hk' | 'us' | 'jp' | 'kr';
 
 function toDecisionSignalMarket(value: string | null | undefined): DecisionSignalMarket | undefined {
   const normalized = String(value || '').toLowerCase();
@@ -570,18 +549,21 @@ const PortfolioPage: React.FC = () => {
     return mapped;
   }, [portfolioSignals, positionRows]);
 
-  const handleAnalyzePosition = async (row: FlatPosition) => {
-    const key = `${row.accountId}-${row.symbol}-${row.market}`;
-    setPositionAnalysisLoadingKey(key);
+  const handleAnalyzePosition = async (row: FlatPosition, analysisMode: 'basic' | 'deep' = 'basic') => {
+    const rowKey = `${row.accountId}-${row.symbol}-${row.market}`;
+    const loadingKey = `${rowKey}-${analysisMode}`;
+    setPositionAnalysisLoadingKey(loadingKey);
     setPositionAnalysisMessage(null);
     setError(null);
     try {
       const task = await portfolioApi.analyzePosition(row.symbol, {
         accountId: row.accountId,
         analysisPhase: 'auto',
+        analysisMode,
         force: false,
       });
-      setPositionAnalysisMessage(`已提交 ${row.symbol} 分析任务：${task.taskId}`);
+      const modeLabel = analysisMode === 'deep' ? '深度分析' : '普通分析';
+      setPositionAnalysisMessage(`已提交 ${row.symbol} ${modeLabel}任务：${task.taskId}`);
     } catch (err) {
       setError(getParsedApiError(err));
     } finally {
@@ -946,11 +928,6 @@ const PortfolioPage: React.FC = () => {
       decisionActionLabels,
     ) ?? text.alert
   );
-  const snapshotQualityMessage = snapshot?.dataQuality === 'partial' && snapshot.limitations?.length
-    ? snapshot.limitations
-      .map((limitation) => formatPortfolioLimitation(limitation, language))
-      .join(language === 'en' ? '; ' : '；')
-    : null;
 
   return (
     <div className="portfolio-page min-h-screen space-y-4 p-4 md:p-6">
@@ -1118,22 +1095,12 @@ const PortfolioPage: React.FC = () => {
               <option value="us">市场：美股（us）</option>
               <option value="jp">市场：日股（jp）</option>
               <option value="kr">市场：韩股（kr）</option>
-              <option value="tw">市场：台股（tw）</option>
             </select>
             <button type="submit" className="btn-secondary text-sm" disabled={accountCreating}>
               {accountCreating ? '创建中...' : '创建账户'}
             </button>
           </form>
         </Card>
-      ) : null}
-
-      {snapshotQualityMessage ? (
-        <InlineAlert
-          variant="warning"
-          title={text.snapshotPartialTitle}
-          message={snapshotQualityMessage}
-          className="rounded-xl px-3 py-2 text-xs shadow-none"
-        />
       ) : null}
 
       <section className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-4 gap-3">
@@ -1207,13 +1174,15 @@ const PortfolioPage: React.FC = () => {
                     <th className="text-right py-2 pr-3">{text.unrealizedPnl}</th>
                     <th className="text-right py-2 pr-3">{text.returnPct}</th>
                     <th className="min-w-[9rem] text-right py-2 pr-3">{t('decisionSignals.portfolioColumn')}</th>
-                    <th className="w-20 text-right py-2">{text.action}</th>
+                    <th className="w-36 text-right py-2">{text.action}</th>
                   </tr>
                 </thead>
                 <tbody>
                   {positionRows.map((row) => {
                     const rowKey = `${row.accountId}-${row.symbol}-${row.market}`;
-                    const analyzing = positionAnalysisLoadingKey === rowKey;
+                    const analyzingBasic = positionAnalysisLoadingKey === `${rowKey}-basic`;
+                    const analyzingDeep = positionAnalysisLoadingKey === `${rowKey}-deep`;
+                    const analyzing = analyzingBasic || analyzingDeep;
                     const signal = signalByPositionKey.get(rowKey);
                     return (
                     <tr key={rowKey} className="border-b border-white/5">
@@ -1254,14 +1223,25 @@ const PortfolioPage: React.FC = () => {
                         <PortfolioSignalSummary item={signal} loading={portfolioSignalsLoading} />
                       </td>
                       <td className="py-2 text-right">
+                        <div className="flex flex-wrap justify-end gap-1.5">
                         <button
                           type="button"
-                          onClick={() => void handleAnalyzePosition(row)}
+                          onClick={() => void handleAnalyzePosition(row, 'basic')}
                           disabled={analyzing}
                           className="btn-secondary px-2 py-1 text-xs disabled:cursor-wait disabled:opacity-60"
                         >
-                          {analyzing ? text.submitting : text.analyze}
+                          {analyzingBasic ? text.submitting : '普通分析'}
                         </button>
+                        <button
+                          type="button"
+                          onClick={() => void handleAnalyzePosition(row, 'deep')}
+                          disabled={analyzing}
+                          title="深度分析会额外拉取研报、题材、资金流、龙虎榜、解禁、两融、大宗、股东户数、公告等因素"
+                          className="btn-secondary px-2 py-1 text-xs disabled:cursor-wait disabled:opacity-60"
+                        >
+                          {analyzingDeep ? text.submitting : '深度分析'}
+                        </button>
+                        </div>
                       </td>
                     </tr>
                     );

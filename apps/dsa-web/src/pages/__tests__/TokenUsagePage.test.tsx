@@ -60,6 +60,7 @@ const dashboardResponse = {
       call_type: 'analysis',
       model: 'openai/gpt-test',
       stock_code: '600519',
+      stock_name: '贵州茅台',
       prompt_tokens: 40,
       completion_tokens: 200,
       total_tokens: 240,
@@ -107,7 +108,7 @@ describe('TokenUsagePage', () => {
     expect(await screen.findByText('400')).toBeInTheDocument();
     expect(screen.getAllByText('openai/gpt-test')).toHaveLength(2);
     expect(screen.getAllByText('个股分析')).toHaveLength(2);
-    expect(screen.getByText(/600519/)).toBeInTheDocument();
+    expect(screen.getByText('贵州茅台 / 600519')).toBeInTheDocument();
     expect(get).toHaveBeenCalledWith('/api/v1/usage/dashboard', {
       params: { period: 'month', limit: 50 },
     });

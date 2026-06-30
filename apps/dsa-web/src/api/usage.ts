@@ -26,6 +26,7 @@ export type UsageCallRecord = {
   callType: string;
   model: string;
   stockCode?: string | null;
+  stockName?: string | null;
   promptTokens: number;
   completionTokens: number;
   totalTokens: number;

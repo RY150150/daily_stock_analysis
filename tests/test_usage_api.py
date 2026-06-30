@@ -48,6 +48,7 @@ class FakeUsageDbManager:
                 "call_type": "analysis",
                 "model": "openai/gpt-test",
                 "stock_code": "600519",
+                "stock_name": "贵州茅台",
                 "provider": "openai",
                 "language": "zh",
                 "market_group": "cn",
@@ -86,6 +87,7 @@ class UsageDashboardApiTestCase(unittest.TestCase):
         self.assertNotIn("context_window", body["by_model"][0])
         self.assertNotIn("context_usage_ratio", body["by_model"][0])
         self.assertEqual(body["recent_calls"][0]["stock_code"], "600519")
+        self.assertEqual(body["recent_calls"][0]["stock_name"], "贵州茅台")
         p05a_internal_fields = {
             "provider",
             "language",

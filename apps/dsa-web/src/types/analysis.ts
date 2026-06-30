@@ -8,6 +8,7 @@
 export type StockReportType = 'simple' | 'detailed' | 'full' | 'brief';
 export type ReportType = StockReportType | 'market_review';
 export type AnalysisPhase = 'auto' | 'premarket' | 'intraday' | 'postmarket';
+export type AnalysisMode = 'basic' | 'deep';
 
 export interface AnalysisRequest {
   stockCode?: string;
@@ -16,6 +17,7 @@ export interface AnalysisRequest {
   forceRefresh?: boolean;
   asyncMode?: boolean;
   analysisPhase?: AnalysisPhase;
+  analysisMode?: AnalysisMode;
   stockName?: string;
   originalQuery?: string;
   selectionSource?: 'manual' | 'autocomplete' | 'import' | 'image';
@@ -73,6 +75,7 @@ export interface ReportMeta {
   stockCode: string;
   stockName: string;
   reportType: ReportType;
+  analysisMode?: AnalysisMode | null;
   reportLanguage?: ReportLanguage;
   createdAt: string;
   currentPrice?: number;
@@ -123,10 +126,7 @@ export interface RelatedBoard {
 
 export interface SectorRankingItem {
   name: string;
-  code?: string;
   changePct?: number;
-  source?: string;
-  updatedAt?: string;
 }
 
 export interface SectorRankings {
@@ -178,7 +178,6 @@ export interface MarketReviewPayload {
   breadth?: MarketReviewBreadth;
   indices?: MarketReviewIndex[];
   sectors?: SectorRankings;
-  concepts?: SectorRankings;
   news?: Array<Record<string, unknown>>;
   sections?: MarketReviewPayloadSection[];
   markets?: Record<string, MarketReviewPayload>;
@@ -256,7 +255,6 @@ export interface ReportDetails {
   dividendMetrics?: Record<string, unknown>;
   belongBoards?: RelatedBoard[];
   sectorRankings?: SectorRankings;
-  conceptRankings?: SectorRankings;
 }
 
 /** Full analysis report */
@@ -318,6 +316,7 @@ export interface TaskAccepted {
   status: 'pending' | 'processing';
   message?: string;
   analysisPhase?: AnalysisPhase;
+  analysisMode?: AnalysisMode;
 }
 
 export interface BatchTaskAcceptedItem {
@@ -327,6 +326,7 @@ export interface BatchTaskAcceptedItem {
   status: 'pending' | 'processing';
   message?: string;
   analysisPhase?: AnalysisPhase;
+  analysisMode?: AnalysisMode;
 }
 
 export interface BatchDuplicateTaskItem {
@@ -359,6 +359,7 @@ export interface TaskStatus {
   originalQuery?: string;
   selectionSource?: string;
   analysisPhase?: AnalysisPhase | null;
+  analysisMode?: AnalysisMode | null;
   skills?: string[];
 }
 
@@ -379,6 +380,7 @@ export interface TaskInfo {
   originalQuery?: string;
   selectionSource?: string;
   analysisPhase?: AnalysisPhase;
+  analysisMode?: AnalysisMode;
   skills?: string[];
 }
 

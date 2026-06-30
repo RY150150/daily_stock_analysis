@@ -42,8 +42,6 @@ from src.utils.data_processing import (
     extract_realtime_detail_fields,
     normalize_model_used,
     parse_json_field,
-    signal_attribution_has_content,
-    signal_attribution_weight_items,
 )
 
 if TYPE_CHECKING:
@@ -290,6 +288,27 @@ class HistoryService:
             context_snapshot,
         )
 
+    @staticmethod
+    def _extract_analysis_mode(raw_result: Any, context_snapshot: Any) -> str:
+        candidates: List[Any] = []
+        if isinstance(raw_result, dict):
+            candidates.append(raw_result.get("analysis_mode"))
+            candidates.append(raw_result.get("analysisMode"))
+        if isinstance(context_snapshot, dict):
+            candidates.append(context_snapshot.get("analysis_mode"))
+            candidates.append(context_snapshot.get("analysisMode"))
+            enhanced = context_snapshot.get("enhanced_context")
+            if isinstance(enhanced, dict):
+                candidates.append(enhanced.get("analysis_mode"))
+                candidates.append(enhanced.get("analysisMode"))
+        for value in candidates:
+            mode = str(value or "").strip().lower()
+            if mode in {"deep", "full"}:
+                return "deep"
+            if mode == "basic":
+                return "basic"
+        return "basic"
+
     def _record_to_list_item_dict(self, record) -> Dict[str, Any]:
         raw_result = parse_json_field(getattr(record, "raw_result", None))
         model_used = raw_result.get("model_used") if isinstance(raw_result, dict) else None
@@ -301,6 +320,7 @@ class HistoryService:
             record.code,
             getattr(record, "context_snapshot", None),
         )
+        analysis_mode = self._extract_analysis_mode(raw_result, getattr(record, "context_snapshot", None))
         action_fields = self._decision_action_fields_for_record(record, raw_result)
 
         return {
@@ -309,6 +329,7 @@ class HistoryService:
             "stock_code": display_code,
             "stock_name": record.name,
             "report_type": record.report_type,
+            "analysis_mode": analysis_mode,
             "trend_prediction": record.trend_prediction,
             "analysis_summary": record.analysis_summary,
             "sentiment_score": record.sentiment_score,
@@ -559,6 +580,7 @@ class HistoryService:
         action_fields = self._decision_action_fields_for_record(record, raw_result)
         display_code = self._display_stock_code(record.code)
         market_phase_summary = self._display_market_phase_summary(record.code, context_snapshot)
+        analysis_mode = self._extract_analysis_mode(raw_result, context_snapshot)
         return {
             "id": record.id,
             "query_id": record.query_id,
@@ -566,6 +588,7 @@ class HistoryService:
             "storage_stock_code": str(record.code or "").strip(),
             "stock_name": record.name,
             "report_type": record.report_type,
+            "analysis_mode": analysis_mode,
             "created_at": record.created_at.isoformat() if record.created_at else None,
             "model_used": model_used,
             "analysis_summary": market_review_content or record.analysis_summary,
@@ -869,6 +892,7 @@ class HistoryService:
                 current_price=raw_result.get("current_price"),
                 change_pct=raw_result.get("change_pct"),
                 model_used=raw_result.get("model_used"),
+                analysis_mode=raw_result.get("analysis_mode", "basic"),
             )
         except Exception as e:
             logger.error(f"Failed to rebuild AnalysisResult: {e}", exc_info=True)
@@ -913,11 +937,17 @@ class HistoryService:
         # Get signal level
         signal_text, signal_emoji, signal_tag = self._get_signal_level(result)
         dashboard = result.dashboard if hasattr(result, 'dashboard') and result.dashboard else {}
+        analysis_mode = "deep" if getattr(result, "analysis_mode", "basic") == "deep" else "basic"
+        analysis_mode_label = (
+            labels["deep_analysis_mode_label"]
+            if analysis_mode == "deep"
+            else labels["basic_analysis_mode_label"]
+        )
 
         report_lines = [
             f"# 📊 {name_escaped} ({result.code}) {labels['report_title']}",
             "",
-            f"> {analysis_date_label}: **{report_date}** | {report_time_label}: {report_time}",
+            f"> {analysis_date_label}: **{report_date}** | {report_time_label}: {report_time} | {labels['analysis_mode_label']}: **{analysis_mode_label}**",
             "",
             "---",
             "",
@@ -1106,34 +1136,6 @@ class HistoryService:
                     report_lines.append(f"- {item}")
                 report_lines.append("")
 
-        # ========== 信号归因分析 ==========
-        signal_attr = dashboard.get('signal_attribution', {}) if dashboard else {}
-        if signal_attribution_has_content(signal_attr):
-            report_lines.extend([
-                f"### 🎯 {labels.get('signal_attribution_heading', '信号归因分析')}",
-                "",
-            ])
-            weight_items = signal_attribution_weight_items(signal_attr)
-            if weight_items:
-                report_lines.append(f"**{labels.get('attribution_weights_label', '归因权重')}**:")
-                weight_labels = {
-                    "technical_indicators": ("📈", labels.get('technical_indicators_label', '技术指标')),
-                    "news_sentiment": ("📰", labels.get('news_sentiment_label', '新闻舆情')),
-                    "fundamentals": ("📊", labels.get('fundamentals_label', '基本面')),
-                    "market_conditions": ("🌐", labels.get('market_conditions_label', '市场环境')),
-                }
-                for key, value in weight_items:
-                    icon, label = weight_labels[key]
-                    report_lines.append(f"- {icon} {label}: {value}%")
-                report_lines.append("")
-            bullish = signal_attr.get('strongest_bullish_signal')
-            bearish = signal_attr.get('strongest_bearish_signal')
-            if bullish:
-                report_lines.append(f"**🐂 {labels.get('strongest_bullish_signal_label', '最强看多信号')}**: {bullish}")
-            if bearish:
-                report_lines.append(f"**🐻 {labels.get('strongest_bearish_signal_label', '最强看空信号')}**: {bearish}")
-            report_lines.append("")
-
         # ========== 如果没有 dashboard，显示传统格式 ==========
         if not dashboard:
             # 操作理由
@@ -1172,6 +1174,7 @@ class HistoryService:
             "---",
             "",
             f"*{labels['generated_at_label']}: {report_time}*",
+            f"*{labels['analysis_mode_label']}: {analysis_mode_label}*",
         ])
 
         return "\n".join(report_lines)

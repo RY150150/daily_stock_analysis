@@ -28,6 +28,7 @@ class TaskStatusEnum(str, Enum):
 
 
 AnalysisPhase = Literal["auto", "premarket", "intraday", "postmarket"]
+AnalysisMode = Literal["basic", "deep"]
 
 
 class AnalyzeRequest(BaseModel):
@@ -59,6 +60,11 @@ class AnalyzeRequest(BaseModel):
     analysis_phase: AnalysisPhase = Field(
         "auto",
         description="分析阶段覆盖：auto(自动推断) / premarket(盘前) / intraday(盘中) / postmarket(盘后)",
+    )
+    analysis_mode: AnalysisMode = Field(
+        "basic",
+        validation_alias=AliasChoices("analysis_mode", "analysisMode"),
+        description="分析模式：basic(基础版本能力) / deep(深度分析，启用 A 股完整直连增强)",
     )
     stock_name: Optional[str] = Field(
         None,
@@ -99,6 +105,7 @@ class AnalyzeRequest(BaseModel):
             "force_refresh": False,
             "async_mode": False,
             "analysis_phase": "auto",
+            "analysis_mode": "basic",
             "stock_name": "贵州茅台",
             "original_query": "茅台",
             "selection_source": "autocomplete",
@@ -178,13 +185,15 @@ class TaskAccepted(BaseModel):
     )
     message: Optional[str] = Field(None, description="提示信息")
     analysis_phase: AnalysisPhase = Field("auto", description="请求的分析阶段")
+    analysis_mode: AnalysisMode = Field("basic", description="请求的分析模式")
     
     model_config = ConfigDict(json_schema_extra={
         "example": {
             "task_id": "task_abc123",
             "status": "pending",
             "message": "Analysis task accepted",
-            "analysis_phase": "auto"
+            "analysis_phase": "auto",
+            "analysis_mode": "basic"
         }
     })
 
@@ -202,6 +211,7 @@ class BatchTaskAcceptedItem(BaseModel):
     )
     message: Optional[str] = Field(None, description="提示信息")
     analysis_phase: AnalysisPhase = Field("auto", description="请求的分析阶段")
+    analysis_mode: AnalysisMode = Field("basic", description="请求的分析模式")
 
     model_config = ConfigDict(json_schema_extra={
         "example": {
@@ -209,7 +219,8 @@ class BatchTaskAcceptedItem(BaseModel):
             "stock_code": "600519",
             "status": "pending",
             "message": "分析任务已加入队列: 600519",
-            "analysis_phase": "auto"
+            "analysis_phase": "auto",
+            "analysis_mode": "basic"
         }
     })
 
@@ -301,6 +312,10 @@ class TaskStatus(BaseModel):
     analysis_phase: Optional[AnalysisPhase] = Field(
         None,
         description="请求的分析阶段；无持久化字段的历史 DB fallback 可能为空",
+    )
+    analysis_mode: Optional[AnalysisMode] = Field(
+        None,
+        description="请求的分析模式；basic(普通分析) / deep(深度分析)",
     )
     skills: Optional[List[str]] = Field(None, description="本次任务使用的策略 skill ID 列表")
     

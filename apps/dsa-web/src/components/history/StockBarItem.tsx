@@ -26,15 +26,14 @@ export const StockBarItemComponent: React.FC<StockBarItemProps> = ({
   isMarketReview = false,
 }) => {
   const { language, t } = useUiLanguage();
-  const sentimentScore = typeof item.sentimentScore === 'number' ? item.sentimentScore : null;
-  const sentimentColor = sentimentScore !== null ? getSentimentColor(sentimentScore) : null;
+  const sentimentColor = item.sentimentScore !== undefined ? getSentimentColor(item.sentimentScore) : null;
   const stockName = item.stockName || item.stockCode;
   const actionLabels = buildDecisionActionLabelMap(t);
   const operationLabel = getDecisionActionLabel(
     item.action,
     item.actionLabel,
     item.operationAdvice,
-    t('history.sentiment'),
+    null,
     actionLabels,
   );
   const phaseLabel = getMarketPhaseSummaryLabel(item.marketPhaseSummary, language)
@@ -86,7 +85,7 @@ export const StockBarItemComponent: React.FC<StockBarItemProps> = ({
                 >
                   {t('stockBar.market')}
                 </Badge>
-              ) : sentimentColor ? (
+              ) : operationLabel && sentimentColor ? (
                 <Badge
                   variant="default"
                   size="sm"
@@ -97,7 +96,7 @@ export const StockBarItemComponent: React.FC<StockBarItemProps> = ({
                     backgroundColor: `${sentimentColor}10`,
                   }}
                 >
-                  {operationLabel} {sentimentScore}
+                  {operationLabel} {item.sentimentScore}
                 </Badge>
               ) : null}
               {onDelete && (

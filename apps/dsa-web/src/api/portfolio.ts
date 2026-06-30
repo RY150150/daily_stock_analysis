@@ -138,6 +138,7 @@ export const portfolioApi = {
       {
         account_id: payload.accountId,
         analysis_phase: payload.analysisPhase ?? 'auto',
+        analysis_mode: payload.analysisMode ?? 'basic',
         force: payload.force ?? false,
       },
     );

@@ -48,6 +48,7 @@ describe('usageApi', () => {
             call_type: 'analysis',
             model: 'minimax/MiniMax-M3',
             stock_code: '600519',
+            stock_name: '贵州茅台',
             prompt_tokens: 10,
             completion_tokens: 40,
             total_tokens: 50,
@@ -67,6 +68,7 @@ describe('usageApi', () => {
     expect(result.byModel[0].maxTotalTokens).toBe(50);
     expect(result.recentCalls[0].calledAt).toBe('2026-06-14T09:30:00');
     expect(result.recentCalls[0].stockCode).toBe('600519');
+    expect(result.recentCalls[0].stockName).toBe('贵州茅台');
   });
 
   it('uses month and 50 as default dashboard query params', async () => {

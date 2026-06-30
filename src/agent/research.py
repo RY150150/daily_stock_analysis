@@ -53,6 +53,13 @@ class ResearchAgent:
         "get_daily_history",
         "get_sector_rankings",
         "get_market_indices",
+        "get_research_reports",
+        "get_valuation_forecast",
+        "get_capital_flow_detail",
+        "get_dragon_tiger_detail",
+        "get_lockup_risk",
+        "get_holder_changes",
+        "get_theme_boards",
     ]
 
     def __init__(

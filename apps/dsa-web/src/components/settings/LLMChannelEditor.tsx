@@ -51,8 +51,6 @@ const KNOWN_MODEL_PREFIXES = new Set([
 const CHANNEL_FIELD_SUFFIXES = ['PROTOCOL', 'BASE_URL', 'API_KEY', 'API_KEYS', 'MODELS', 'EXTRA_HEADERS', 'ENABLED'] as const;
 const CHANNEL_FIELD_KEY_PATTERN = /^LLM_([A-Z0-9_]+)_(PROTOCOL|BASE_URL|API_KEY|API_KEYS|MODELS|EXTRA_HEADERS|ENABLED)$/;
 const FALSEY_VALUES = new Set(['0', 'false', 'no', 'off']);
-const HERMES_CHANNEL_NAME = 'hermes';
-const HERMES_DEFAULT_MODEL = 'hermes-agent';
 
 const RUNTIME_CAPABILITY_OPTIONS: Array<{ value: LLMCapabilityCheck; label: string; hint: string }> = [
   { value: 'json', label: 'JSON', hint: '检测 response_format JSON 输出是否可用。' },
@@ -66,54 +64,6 @@ const CAPABILITY_STATUS_LABELS: Record<LLMCapabilityCheckResult['status'], strin
   failed: '失败',
   skipped: '跳过',
 };
-
-const isHermesChannel = (channel: Pick<ChannelConfig, 'name'>): boolean => (
-  channel.name.trim().toLowerCase() === HERMES_CHANNEL_NAME
-);
-
-function canonicalizeHermesRouteModel(model: string): string {
-  const trimmed = model.trim() || HERMES_DEFAULT_MODEL;
-  return trimmed.startsWith('openai/') ? trimmed : `openai/${trimmed}`;
-}
-
-function routeIdentityCandidates(model: string): Set<string> {
-  const trimmed = model.trim();
-  if (!trimmed) return new Set();
-  const candidates = new Set<string>([trimmed]);
-  if (!trimmed.startsWith('openai/') && !trimmed.includes('/')) {
-    candidates.add(`openai/${trimmed}`);
-  }
-  return candidates;
-}
-
-function getRouteProvenance(
-  routeProvenanceMap: Map<string, RouteProvenance>,
-  model: string,
-): RouteProvenance | undefined {
-  for (const candidate of routeIdentityCandidates(model)) {
-    const origin = routeProvenanceMap.get(candidate);
-    if (origin) return origin;
-  }
-  return undefined;
-}
-
-const shouldUseSavedHermesSecret = (
-  channel: Pick<ChannelConfig, 'name' | 'apiKey'>,
-  maskToken: string,
-  hasPersistedSecret: boolean,
-): boolean => (
-  isHermesChannel(channel) && channel.apiKey === maskToken && hasPersistedSecret
-);
-
-const hasRuntimeOnlyMaskedHermesSecret = (
-  channel: Pick<ChannelConfig, 'name' | 'apiKey'>,
-  maskToken: string,
-  hasPersistedSecret: boolean,
-): boolean => (
-  isHermesChannel(channel) && channel.apiKey === maskToken && !hasPersistedSecret
-);
-
-const RUNTIME_ONLY_HERMES_SECRET_MESSAGE = '运行时注入的 Hermes Key 不会回传；如需在设置页测试，请重新输入 Key 或保存到 .env。';
 
 interface ChannelConfig {
   id: string;
@@ -168,6 +118,7 @@ interface ChannelRowProps {
   busy: boolean;
   visibleKey: boolean;
   expanded: boolean;
+  runtimePrimaryModel?: string;
   testState?: ChannelTestState;
   discoveryState?: ChannelDiscoveryState;
   capabilityState?: ChannelCapabilityState;
@@ -177,6 +128,7 @@ interface ChannelRowProps {
   onToggleKeyVisibility: (index: number, nextVisible: boolean) => void;
   onTest: (channel: ChannelConfig, index: number) => void;
   onDiscoverModels: (channel: ChannelConfig) => void;
+  onSetDefaultModel?: (channel: ChannelConfig, index: number, model: string) => void;
   onToggleCapability: (channel: ChannelConfig, capability: LLMCapabilityCheck) => void;
   onCheckCapabilities: (channel: ChannelConfig) => void;
 }
@@ -261,9 +213,6 @@ function resolveInitialChannelApiKeySource(
   const apiKeysValue = (initialItemValueByKey.get(apiKeysKey) || '').trim();
   const apiKeyValue = (initialItemValueByKey.get(apiKeyKey) || '').trim();
 
-  if (channelName.trim().toLowerCase() === HERMES_CHANNEL_NAME && apiKeyValue && initialItemSourceByKey.has(apiKeyKey)) {
-    return initialItemSourceByKey.get(apiKeyKey);
-  }
   if (apiKeysValue && initialItemSourceByKey.has(apiKeysKey)) {
     return initialItemSourceByKey.get(apiKeysKey);
   }
@@ -292,9 +241,6 @@ function resolveInitialChannelApiKeyValue(
   const apiKeysValue = (itemValueByKey.get(apiKeysKey) || '').trim();
   const apiKeyValue = (itemValueByKey.get(apiKeyKey) || '').trim();
 
-  if (channelName.trim().toLowerCase() === HERMES_CHANNEL_NAME && apiKeyValue) {
-    return apiKeyValue;
-  }
   if (apiKeysValue && itemSourceByKey.has(apiKeysKey)) {
     return apiKeysValue;
   }
@@ -402,6 +348,7 @@ const ChannelRow: React.FC<ChannelRowProps> = ({
   busy,
   visibleKey,
   expanded,
+  runtimePrimaryModel,
   testState,
   discoveryState,
   capabilityState,
@@ -411,6 +358,7 @@ const ChannelRow: React.FC<ChannelRowProps> = ({
   onToggleKeyVisibility,
   onTest,
   onDiscoverModels,
+  onSetDefaultModel,
   onToggleCapability,
   onCheckCapabilities,
 }) => {
@@ -421,9 +369,6 @@ const ChannelRow: React.FC<ChannelRowProps> = ({
   const providerSources = showProviderTemplateDetails ? (preset?.officialSources || []) : [];
   const providerHint = showProviderTemplateDetails ? preset?.configHint : undefined;
   const selectedModels = splitModels(channel.models);
-  const runtimeCapabilityOptions = isHermesChannel(channel)
-    ? RUNTIME_CAPABILITY_OPTIONS.filter((option) => option.value === 'json')
-    : RUNTIME_CAPABILITY_OPTIONS;
   const discoveredModels = discoveryState?.models || [];
   const manualOnlyModels = selectedModels.filter(
     (model) => !discoveredModels.some((discoveredModel) => areModelsEquivalent(model, discoveredModel, channel.protocol)),
@@ -440,11 +385,15 @@ const ChannelRow: React.FC<ChannelRowProps> = ({
   const selectedCapabilities = capabilityState?.selected || [];
   const capabilityResults = capabilityState?.results || {};
   const capabilityBusy = capabilityState?.status === 'loading';
+  const selectedDiscoveredDefaultModel = discoveredModels.find((model) => (
+    normalizeModelForRuntime(model, channel.protocol) === runtimePrimaryModel
+  )) || '';
   const channelNameInputId = `llm-channel-${channel.id}-name`;
   const protocolInputId = `llm-channel-${channel.id}-protocol`;
   const baseUrlInputId = `llm-channel-${channel.id}-base-url`;
   const apiKeyInputId = `llm-channel-${channel.id}-api-key`;
   const modelsInputId = `llm-channel-${channel.id}-models`;
+  const defaultModelInputId = `llm-channel-${channel.id}-default-model`;
 
   return (
     <div className="mb-2 overflow-hidden rounded-xl border border-[var(--settings-border)] bg-[var(--settings-surface)] shadow-soft-card transition-[background-color,border-color,box-shadow] duration-200 hover:border-[var(--settings-border-strong)] hover:bg-[var(--settings-surface-hover)]">
@@ -685,28 +634,53 @@ const ChannelRow: React.FC<ChannelRowProps> = ({
             ) : null}
 
             {discoveredModels.length > 0 ? (
-              <div>
-                <HelpLabel
-                  label="可选模型（可多选）"
-                  fieldKey="LLM_CHANNEL_DISCOVERED_MODELS"
-                  helpKey="settings.llm_channel.models"
-                  examples={['LLM_DEEPSEEK_MODELS=deepseek-v4-flash,deepseek-v4-pro']}
-                />
-                <div className="max-h-48 space-y-2 overflow-y-auto rounded-xl border border-[var(--settings-border)] bg-[var(--settings-surface)] p-3">
-                  {discoveredModels.map((model) => (
-                    <label key={model} className="flex items-center gap-2 text-sm text-secondary-text">
-                      <input
-                        type="checkbox"
-                        checked={selectedModels.some((selectedModel) => (
-                          areModelsEquivalent(selectedModel, model, channel.protocol)
-                        ))}
-                        disabled={busy}
-                        onChange={() => onUpdate(index, 'models', toggleModelSelection(channel.models, model, channel.protocol))}
-                        className="settings-input-checkbox h-4 w-4 rounded border-border/70 bg-base"
-                      />
-                      <span>{model}</span>
-                    </label>
-                  ))}
+              <div className="grid gap-3 lg:grid-cols-[minmax(0,0.9fr)_minmax(0,1.1fr)]">
+                <div>
+                  <HelpLabel
+                    htmlFor={defaultModelInputId}
+                    label="默认使用模型"
+                    fieldKey="LITELLM_MODEL"
+                    helpKey="settings.llm_channel.primary_model"
+                    examples={['LITELLM_MODEL=openai/gpt-5.4-mini']}
+                  />
+                  <Select
+                    id={defaultModelInputId}
+                    value={selectedDiscoveredDefaultModel}
+                    onChange={(value) => onSetDefaultModel?.(channel, index, value)}
+                    options={[
+                      { value: '', label: '选择后续 API 任务默认模型' },
+                      ...discoveredModels.map((model) => ({ value: model, label: model })),
+                    ]}
+                    disabled={busy || !onSetDefaultModel}
+                    placeholder="选择模型"
+                  />
+                  <p className="mt-1 text-[11px] leading-5 text-secondary-text">
+                    选择后会同步为主模型和 Agent 主模型；点击保存后，分析、问股、选股重排都会默认使用它。
+                  </p>
+                </div>
+                <div>
+                  <HelpLabel
+                    label="可用模型列表"
+                    fieldKey="LLM_CHANNEL_DISCOVERED_MODELS"
+                    helpKey="settings.llm_channel.models"
+                    examples={['LLM_DEEPSEEK_MODELS=deepseek-v4-flash,deepseek-v4-pro']}
+                  />
+                  <div className="max-h-48 space-y-2 overflow-y-auto rounded-xl border border-[var(--settings-border)] bg-[var(--settings-surface)] p-3">
+                    {discoveredModels.map((model) => (
+                      <label key={model} className="flex items-center gap-2 text-sm text-secondary-text">
+                        <input
+                          type="checkbox"
+                          checked={selectedModels.some((selectedModel) => (
+                            areModelsEquivalent(selectedModel, model, channel.protocol)
+                          ))}
+                          disabled={busy}
+                          onChange={() => onUpdate(index, 'models', toggleModelSelection(channel.models, model, channel.protocol))}
+                          className="settings-input-checkbox h-4 w-4 rounded border-border/70 bg-base"
+                        />
+                        <span>{model}</span>
+                      </label>
+                    ))}
+                  </div>
                 </div>
               </div>
             ) : null}
@@ -807,7 +781,7 @@ const ChannelRow: React.FC<ChannelRowProps> = ({
             </div>
 
             <div className="flex flex-wrap gap-2">
-              {runtimeCapabilityOptions.map((option) => (
+              {RUNTIME_CAPABILITY_OPTIONS.map((option) => (
                 <Tooltip key={option.value} content={option.hint}>
                   <label className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-[var(--settings-border)] bg-[var(--settings-surface)] px-2 py-1 text-[11px] text-secondary-text">
                     <input
@@ -1016,44 +990,6 @@ function resolveModelPreview(models: string, protocol: ChannelProtocol): string[
   return splitModels(models).map((model) => normalizeModelForRuntime(model, protocol));
 }
 
-interface RouteProvenance {
-  routeName: string;
-  hasHermes: boolean;
-  hasNonHermes: boolean;
-}
-
-function resolveChannelRouteModels(channel: ChannelConfig): string[] {
-  if (isHermesChannel(channel)) {
-    const models = splitModels(channel.models);
-    return (models.length > 0 ? models : [HERMES_DEFAULT_MODEL]).map(canonicalizeHermesRouteModel);
-  }
-  return resolveModelPreview(channel.models, channel.protocol);
-}
-
-function buildRouteProvenanceMap(channels: ChannelConfig[]): Map<string, RouteProvenance> {
-  const provenance = new Map<string, RouteProvenance>();
-  for (const channel of channels) {
-    if (!channel.enabled || !channel.name.trim()) {
-      continue;
-    }
-    const hermes = isHermesChannel(channel);
-    for (const routeName of resolveChannelRouteModels(channel)) {
-      if (!routeName) continue;
-      const existing = provenance.get(routeName) || {
-        routeName,
-        hasHermes: false,
-        hasNonHermes: false,
-      };
-      provenance.set(routeName, {
-        ...existing,
-        hasHermes: existing.hasHermes || hermes,
-        hasNonHermes: existing.hasNonHermes || !hermes,
-      });
-    }
-  }
-  return provenance;
-}
-
 function buildModelOptions(models: string[], selectedModel: string, autoLabel: string): Array<{ value: string; label: string }> {
   const options: Array<{ value: string; label: string }> = [{ value: '', label: autoLabel }];
   if (selectedModel && !models.includes(selectedModel)) {
@@ -1234,43 +1170,26 @@ function hasLegacyRuntimeSource(model: string, itemMap: Map<string, string>): bo
 }
 
 function isRuntimeModelAvailable(model: string, availableModels: string[], itemMap: Map<string, string>): boolean {
-  const normalizedModel = model.trim();
-  const matchesAvailableModel = normalizedModel.length > 0 && availableModels.includes(normalizedModel);
-  return matchesAvailableModel
+  return availableModels.includes(model)
     || usesDirectEnvProvider(model)
     || (availableModels.length === 0 && hasLegacyRuntimeSource(model, itemMap));
 }
 
-function hasCanonicalRouteAliasMismatch(model: string, availableModels: string[]): boolean {
-  const normalizedModel = model.trim();
-  if (!normalizedModel || availableModels.includes(normalizedModel) || usesDirectEnvProvider(normalizedModel)) {
-    return false;
-  }
-  for (const candidate of routeIdentityCandidates(normalizedModel)) {
-    if (candidate !== normalizedModel && availableModels.includes(candidate)) {
-      return true;
-    }
-  }
-  return false;
-}
-
 function sanitizeRuntimeConfigForSave(
   runtimeConfig: RuntimeConfig,
-  generationModels: string[],
-  agentSafeModels: string[],
-  visionSafeModels: string[],
+  availableModels: string[],
   itemMap: Map<string, string>,
 ): RuntimeConfig {
-  const primaryModel = runtimeConfig.primaryModel && !isRuntimeModelAvailable(runtimeConfig.primaryModel, generationModels, itemMap)
+  const primaryModel = runtimeConfig.primaryModel && !isRuntimeModelAvailable(runtimeConfig.primaryModel, availableModels, itemMap)
     ? ''
     : runtimeConfig.primaryModel;
-  const agentPrimaryModel = runtimeConfig.agentPrimaryModel && !isRuntimeModelAvailable(runtimeConfig.agentPrimaryModel, agentSafeModels, itemMap)
+  const agentPrimaryModel = runtimeConfig.agentPrimaryModel && !isRuntimeModelAvailable(runtimeConfig.agentPrimaryModel, availableModels, itemMap)
     ? ''
     : runtimeConfig.agentPrimaryModel;
-  const visionModel = runtimeConfig.visionModel && !isRuntimeModelAvailable(runtimeConfig.visionModel, visionSafeModels, itemMap)
+  const visionModel = runtimeConfig.visionModel && !isRuntimeModelAvailable(runtimeConfig.visionModel, availableModels, itemMap)
     ? ''
     : runtimeConfig.visionModel;
-  const fallbackModels = runtimeConfig.fallbackModels.filter((model) => isRuntimeModelAvailable(model, generationModels, itemMap));
+  const fallbackModels = runtimeConfig.fallbackModels.filter((model) => isRuntimeModelAvailable(model, availableModels, itemMap));
 
   return {
     ...runtimeConfig,
@@ -1410,14 +1329,8 @@ function channelsToUpdateItems(
     updates.push({ key: `${prefix}_PROTOCOL`, value: channel.protocol });
     updates.push({ key: `${prefix}_BASE_URL`, value: channel.baseUrl });
     updates.push({ key: `${prefix}_ENABLED`, value: channel.enabled ? 'true' : 'false' });
-    if (isHermesChannel(channel)) {
-      updates.push({ key: `${prefix}_API_KEY`, value: channel.apiKey });
-      updates.push({ key: `${prefix}_API_KEYS`, value: '' });
-      updates.push({ key: `${prefix}_EXTRA_HEADERS`, value: '' });
-    } else {
-      updates.push({ key: `${prefix}_API_KEY${isMultiKey ? 'S' : ''}`, value: channel.apiKey });
-      updates.push({ key: `${prefix}_API_KEY${isMultiKey ? '' : 'S'}`, value: '' });
-    }
+    updates.push({ key: `${prefix}_API_KEY${isMultiKey ? 'S' : ''}`, value: channel.apiKey });
+    updates.push({ key: `${prefix}_API_KEY${isMultiKey ? '' : 'S'}`, value: '' });
     updates.push({ key: `${prefix}_MODELS`, value: channel.models });
   }
 
@@ -1487,9 +1400,6 @@ export const LLMChannelEditor: React.FC<LLMChannelEditorProps> = ({
   const initialNames = useMemo(() => initialChannels.map((channel) => channel.name), [initialChannels]);
   const initialRuntimeConfig = useMemo(() => parseRuntimeConfigFromItems(items), [items]);
   const savedItemMap = useMemo(() => new Map(items.map((item) => [item.key.toUpperCase(), item.value])), [items]);
-  const hasPersistedHermesSecret = (channel: ChannelConfig): boolean => (
-    isHermesChannel(channel) && initialItemSourceByKey.get('LLM_HERMES_API_KEY') === true
-  );
   const hasLitellmConfig = useMemo(
     () => items.some((item) => item.key === 'LITELLM_CONFIG' && item.value.trim().length > 0),
     [items],
@@ -1552,49 +1462,26 @@ export const LLMChannelEditor: React.FC<LLMChannelEditorProps> = ({
     setIsCollapsed(false);
   }, [channelsFingerprint, runtimeFingerprint, initialChannels, initialRuntimeConfig]);
 
-  const routeProvenanceMap = useMemo(() => {
+  const availableModels = useMemo(() => {
     if (!managesRuntimeConfig) {
-      return new Map<string, RouteProvenance>();
+      return [];
     }
-    return buildRouteProvenanceMap(channels);
+    const seen = new Set<string>();
+    const models: string[] = [];
+    for (const channel of channels) {
+      if (!channel.enabled || !channel.name.trim()) {
+        continue;
+      }
+      for (const model of resolveModelPreview(channel.models, channel.protocol)) {
+        if (!model || seen.has(model)) {
+          continue;
+        }
+        seen.add(model);
+        models.push(model);
+      }
+    }
+    return models;
   }, [channels, managesRuntimeConfig]);
-
-  const availableModels = useMemo(
-    () => Array.from(routeProvenanceMap.values())
-      .filter((origin) => !(origin.hasHermes && origin.hasNonHermes))
-      .map((origin) => origin.routeName),
-    [routeProvenanceMap],
-  );
-
-  const agentSafeModels = useMemo(
-    () => Array.from(routeProvenanceMap.values())
-      .filter((origin) => !origin.hasHermes || origin.hasNonHermes)
-      .map((origin) => origin.routeName),
-    [routeProvenanceMap],
-  );
-
-  const visionSafeModels = useMemo(
-    () => Array.from(routeProvenanceMap.values())
-      .filter((origin) => !origin.hasHermes)
-      .map((origin) => origin.routeName),
-    [routeProvenanceMap],
-  );
-
-  const agentSelectedModelForOptions = useMemo(() => {
-    if (!runtimeConfig.agentPrimaryModel || agentSafeModels.includes(runtimeConfig.agentPrimaryModel)) {
-      return runtimeConfig.agentPrimaryModel;
-    }
-    const origin = getRouteProvenance(routeProvenanceMap, runtimeConfig.agentPrimaryModel);
-    return origin?.hasHermes && !origin.hasNonHermes ? '' : runtimeConfig.agentPrimaryModel;
-  }, [agentSafeModels, routeProvenanceMap, runtimeConfig.agentPrimaryModel]);
-
-  const visionSelectedModelForOptions = useMemo(() => {
-    if (!runtimeConfig.visionModel || visionSafeModels.includes(runtimeConfig.visionModel)) {
-      return runtimeConfig.visionModel;
-    }
-    const origin = getRouteProvenance(routeProvenanceMap, runtimeConfig.visionModel);
-    return origin?.hasHermes ? '' : runtimeConfig.visionModel;
-  }, [routeProvenanceMap, runtimeConfig.visionModel, visionSafeModels]);
 
   const hasChanges = useMemo(() => {
     const runtimeChanged = (
@@ -1750,33 +1637,8 @@ export const LLMChannelEditor: React.FC<LLMChannelEditorProps> = ({
       return;
     }
 
-    if (managesRuntimeConfig) {
-      const mixedPrimary = runtimeConfig.primaryModel
-        && getRouteProvenance(routeProvenanceMap, runtimeConfig.primaryModel)?.hasHermes
-        && getRouteProvenance(routeProvenanceMap, runtimeConfig.primaryModel)?.hasNonHermes;
-      const mixedFallback = runtimeConfig.fallbackModels.find((model) => {
-        const origin = getRouteProvenance(routeProvenanceMap, model);
-        return origin?.hasHermes && origin.hasNonHermes;
-      });
-      if (mixedPrimary || mixedFallback) {
-        setSaveMessage({ type: 'local-error', text: 'Mixed Hermes/non-Hermes route 暂不支持作为主生成或备选模型，请选择纯 Hermes 或纯非 Hermes route。' });
-        return;
-      }
-
-      const nonCanonicalRouteAlias = (
-        hasCanonicalRouteAliasMismatch(runtimeConfig.primaryModel, availableModels)
-        || hasCanonicalRouteAliasMismatch(runtimeConfig.agentPrimaryModel, agentSafeModels)
-        || hasCanonicalRouteAliasMismatch(runtimeConfig.visionModel, visionSafeModels)
-        || runtimeConfig.fallbackModels.some((model) => hasCanonicalRouteAliasMismatch(model, availableModels))
-      );
-      if (nonCanonicalRouteAlias) {
-        setSaveMessage({ type: 'local-error', text: '当前运行时模型使用非规范 route alias，请从下拉框重新选择规范模型。' });
-        return;
-      }
-    }
-
     const runtimeConfigForSave = managesRuntimeConfig
-      ? sanitizeRuntimeConfigForSave(runtimeConfig, availableModels, agentSafeModels, visionSafeModels, savedItemMap)
+      ? sanitizeRuntimeConfigForSave(runtimeConfig, availableModels, savedItemMap)
       : runtimeConfig;
     if (!runtimeConfigsAreEqual(runtimeConfigForSave, runtimeConfig)) {
       setRuntimeConfig(runtimeConfigForSave);
@@ -1791,9 +1653,9 @@ export const LLMChannelEditor: React.FC<LLMChannelEditorProps> = ({
       }
 
       const invalidAgentPrimaryModel = runtimeConfigForSave.agentPrimaryModel
-        && !isRuntimeModelAvailable(runtimeConfigForSave.agentPrimaryModel, agentSafeModels, savedItemMap);
+        && !isRuntimeModelAvailable(runtimeConfigForSave.agentPrimaryModel, availableModels, savedItemMap);
       if (invalidAgentPrimaryModel) {
-        setSaveMessage({ type: 'local-error', text: '当前 Agent 主模型没有 Agent-safe 非 Hermes deployment，请重新选择。' });
+        setSaveMessage({ type: 'local-error', text: '当前 Agent 主模型不在已启用渠道的模型列表中，请重新选择。' });
         return;
       }
 
@@ -1806,9 +1668,9 @@ export const LLMChannelEditor: React.FC<LLMChannelEditorProps> = ({
       }
 
       const invalidVisionModel = runtimeConfigForSave.visionModel
-        && !isRuntimeModelAvailable(runtimeConfigForSave.visionModel, visionSafeModels, savedItemMap);
+        && !isRuntimeModelAvailable(runtimeConfigForSave.visionModel, availableModels, savedItemMap);
       if (invalidVisionModel) {
-        setSaveMessage({ type: 'local-error', text: '当前 Vision 模型不能包含 Hermes deployment，请重新选择纯非 Hermes route。' });
+        setSaveMessage({ type: 'local-error', text: '当前 Vision 模型不在已启用渠道的模型列表中，请重新选择。' });
         return;
       }
     }
@@ -1858,14 +1720,6 @@ export const LLMChannelEditor: React.FC<LLMChannelEditorProps> = ({
   };
 
   const handleTest = async (channel: ChannelConfig, index: number) => {
-    if (hasRuntimeOnlyMaskedHermesSecret(channel, maskToken, hasPersistedHermesSecret(channel))) {
-      setTestStates((previous) => ({
-        ...previous,
-        [index]: { status: 'error', text: RUNTIME_ONLY_HERMES_SECRET_MESSAGE },
-      }));
-      return;
-    }
-
     setTestStates((previous) => ({
       ...previous,
       [index]: { status: 'loading', text: '测试中...' },
@@ -1879,7 +1733,6 @@ export const LLMChannelEditor: React.FC<LLMChannelEditorProps> = ({
         apiKey: channel.apiKey,
         models: splitModels(channel.models),
         enabled: channel.enabled,
-        useSavedSecret: shouldUseSavedHermesSecret(channel, maskToken, hasPersistedHermesSecret(channel)),
       });
 
       const text = result.success
@@ -1905,19 +1758,6 @@ export const LLMChannelEditor: React.FC<LLMChannelEditorProps> = ({
   };
 
   const handleDiscoverModels = async (channel: ChannelConfig) => {
-    if (hasRuntimeOnlyMaskedHermesSecret(channel, maskToken, hasPersistedHermesSecret(channel))) {
-      setDiscoveryStates((previous) => ({
-        ...previous,
-        [channel.id]: {
-          status: 'error',
-          text: RUNTIME_ONLY_HERMES_SECRET_MESSAGE,
-          hint: undefined,
-          models: previous[channel.id]?.models || [],
-        },
-      }));
-      return;
-    }
-
     const requestId = discoveryRequestIdRef.current + 1;
     discoveryRequestIdRef.current = requestId;
     discoveryNonceRef.current[channel.id] = requestId;
@@ -1940,7 +1780,6 @@ export const LLMChannelEditor: React.FC<LLMChannelEditorProps> = ({
         baseUrl: channel.baseUrl,
         apiKey: channel.apiKey,
         models: splitModels(channel.models),
-        useSavedSecret: shouldUseSavedHermesSecret(channel, maskToken, hasPersistedHermesSecret(channel)),
       });
 
       if (discoveryNonceRef.current[channel.id] !== nonce) return;
@@ -1993,24 +1832,8 @@ export const LLMChannelEditor: React.FC<LLMChannelEditorProps> = ({
   };
 
   const handleCapabilityCheck = async (channel: ChannelConfig) => {
-    const selected = (capabilityStates[channel.id]?.selected || []).filter(
-      (capability) => !isHermesChannel(channel) || capability === 'json',
-    );
+    const selected = capabilityStates[channel.id]?.selected || [];
     if (selected.length === 0) return;
-
-    if (hasRuntimeOnlyMaskedHermesSecret(channel, maskToken, hasPersistedHermesSecret(channel))) {
-      setCapabilityStates((previous) => ({
-        ...previous,
-        [channel.id]: {
-          selected,
-          status: 'error',
-          text: RUNTIME_ONLY_HERMES_SECRET_MESSAGE,
-          hint: undefined,
-          results: {},
-        },
-      }));
-      return;
-    }
 
     const requestId = capabilityRequestIdRef.current + 1;
     capabilityRequestIdRef.current = requestId;
@@ -2037,7 +1860,6 @@ export const LLMChannelEditor: React.FC<LLMChannelEditorProps> = ({
         models: splitModels(channel.models),
         enabled: channel.enabled,
         capabilityChecks: selected,
-        useSavedSecret: shouldUseSavedHermesSecret(channel, maskToken, hasPersistedHermesSecret(channel)),
       });
 
       if (capabilityNonceRef.current[channel.id] !== nonce) return;
@@ -2090,6 +1912,26 @@ export const LLMChannelEditor: React.FC<LLMChannelEditorProps> = ({
       ...previous,
       primaryModel: value,
       fallbackModels: previous.fallbackModels.filter((model) => model !== value),
+    }));
+  };
+
+  const setChannelDefaultModel = (channel: ChannelConfig, index: number, model: string) => {
+    if (!model) {
+      return;
+    }
+    const runtimeModel = normalizeModelForRuntime(model, channel.protocol);
+    const nextModels = splitModels(channel.models).some((existingModel) => (
+      areModelsEquivalent(existingModel, model, channel.protocol)
+    ))
+      ? channel.models
+      : [...splitModels(channel.models), model].join(',');
+
+    updateChannel(index, 'models', nextModels);
+    setRuntimeConfig((previous) => ({
+      ...previous,
+      primaryModel: runtimeModel,
+      agentPrimaryModel: runtimeModel,
+      fallbackModels: previous.fallbackModels.filter((item) => item !== runtimeModel),
     }));
   };
 
@@ -2182,8 +2024,10 @@ export const LLMChannelEditor: React.FC<LLMChannelEditorProps> = ({
                 onToggleKeyVisibility={toggleKeyVisibility}
                 onTest={(ch, idx) => void handleTest(ch, idx)}
                 onDiscoverModels={(channel) => void handleDiscoverModels(channel)}
+                onSetDefaultModel={managesRuntimeConfig ? setChannelDefaultModel : undefined}
                 onToggleCapability={toggleCapability}
                 onCheckCapabilities={(channel) => void handleCapabilityCheck(channel)}
+                runtimePrimaryModel={runtimeConfig.primaryModel}
               />
             ))}
           </div>
@@ -2264,11 +2108,7 @@ export const LLMChannelEditor: React.FC<LLMChannelEditorProps> = ({
                         ...previous,
                         agentPrimaryModel: normalizeAgentPrimaryModel(value),
                       }))}
-                      options={buildModelOptions(
-                        agentSafeModels,
-                        agentSelectedModelForOptions,
-                        '自动（继承普通分析主模型）',
-                      )}
+                      options={buildModelOptions(availableModels, runtimeConfig.agentPrimaryModel, '自动（继承普通分析主模型）')}
                       disabled={busy}
                       placeholder=""
                     />
@@ -2314,11 +2154,7 @@ export const LLMChannelEditor: React.FC<LLMChannelEditorProps> = ({
                       id="runtime-vision-model"
                       value={runtimeConfig.visionModel}
                       onChange={(value) => setRuntimeConfig((previous) => ({ ...previous, visionModel: value }))}
-                      options={buildModelOptions(
-                        visionSafeModels,
-                        visionSelectedModelForOptions,
-                        '自动（跟随 Vision 默认逻辑）',
-                      )}
+                      options={buildModelOptions(availableModels, runtimeConfig.visionModel, '自动（跟随 Vision 默认逻辑）')}
                       disabled={busy}
                       placeholder=""
                     />

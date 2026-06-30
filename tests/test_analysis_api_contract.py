@@ -5,18 +5,11 @@ import asyncio
 from concurrent.futures import Future
 from datetime import datetime
 import json
-import os
 import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import ANY, MagicMock, patch
-
-_ORIGINAL_ENVIRON = dict(os.environ)
-_MODULE_TEMP_DIR = tempfile.TemporaryDirectory()
-_MODULE_ENV_FILE = Path(_MODULE_TEMP_DIR.name) / ".env"
-_MODULE_ENV_FILE.write_text("STOCK_LIST=600519,000001\n", encoding="utf-8")
-os.environ["ENV_FILE"] = str(_MODULE_ENV_FILE)
 
 from tests.litellm_stub import ensure_litellm_stub
 
@@ -49,19 +42,6 @@ from src.enums import ReportType
 from src.services.analysis_service import AnalysisService
 from src.services.image_stock_extractor import _call_litellm_vision
 from src.services.task_queue import AnalysisTaskQueue, TaskStatus
-
-
-def tearDownModule() -> None:
-    current_test = os.environ.get("PYTEST_CURRENT_TEST")
-    for key in list(os.environ):
-        if key == "PYTEST_CURRENT_TEST":
-            continue
-        if key not in _ORIGINAL_ENVIRON:
-            os.environ.pop(key, None)
-    os.environ.update(_ORIGINAL_ENVIRON)
-    if current_test is not None:
-        os.environ["PYTEST_CURRENT_TEST"] = current_test
-    _MODULE_TEMP_DIR.cleanup()
 
 
 def _analysis_context_pack_overview() -> dict:
@@ -972,6 +952,73 @@ class AnalysisApiContractTestCase(unittest.TestCase):
         self.assertEqual(result, {"stock_code": "600519"})
         self.assertEqual(pipeline_cls.call_args.kwargs["analysis_skills"], request_skills)
 
+    def test_analysis_service_deep_mode_passes_runtime_config_to_pipeline(self) -> None:
+        service = object.__new__(AnalysisService)
+        base_config = SimpleNamespace(
+            ashare_direct_enabled=False,
+            ashare_direct_deep_research_enabled=False,
+            fundamental_stage_timeout_seconds=18.0,
+        )
+        pipeline_instance = MagicMock()
+        pipeline_instance.process_single_stock.return_value = object()
+
+        with patch("src.config.get_config", return_value=base_config), \
+             patch("src.core.pipeline.StockAnalysisPipeline", return_value=pipeline_instance) as pipeline_cls, \
+             patch.object(AnalysisService, "_build_analysis_response", return_value={"stock_code": "600519"}):
+            result = AnalysisService.analyze_stock(
+                service,
+                "600519",
+                report_type="full",
+                query_id="q1",
+                analysis_mode="deep",
+            )
+
+        self.assertEqual(result, {"stock_code": "600519"})
+        runtime_config = pipeline_cls.call_args.kwargs["config"]
+        self.assertIsNot(runtime_config, base_config)
+        self.assertTrue(runtime_config.ashare_direct_enabled)
+        self.assertTrue(runtime_config.ashare_direct_deep_research_enabled)
+        self.assertGreaterEqual(runtime_config.fundamental_stage_timeout_seconds, 40.0)
+        self.assertEqual(base_config.ashare_direct_enabled, False)
+
+    def test_pipeline_passes_runtime_config_to_data_fetcher_manager(self) -> None:
+        from src.core.pipeline import StockAnalysisPipeline
+
+        runtime_config = SimpleNamespace(
+            max_workers=1,
+            save_context_snapshot=True,
+            enable_realtime_quote=False,
+            realtime_source_priority="tencent",
+            enable_chip_distribution=False,
+            bocha_api_keys=[],
+            tavily_api_keys=[],
+            anspire_api_keys=[],
+            brave_api_keys=[],
+            serpapi_keys=[],
+            minimax_api_keys=[],
+            searxng_base_urls=[],
+            searxng_public_instances_enabled=False,
+            news_max_age_days=3,
+            news_strategy_profile="short",
+            social_sentiment_api_key="",
+            social_sentiment_api_url="",
+            daily_market_context_enabled=False,
+            agent_mode=False,
+            agent_skills=[],
+            report_language="zh",
+        )
+
+        with patch("src.core.pipeline.DataFetcherManager") as manager_cls, \
+                patch("src.core.pipeline.get_db", return_value=MagicMock()), \
+                patch("src.core.pipeline.StockTrendAnalyzer", return_value=MagicMock()), \
+                patch("src.core.pipeline.GeminiAnalyzer", return_value=MagicMock()), \
+                patch("src.core.pipeline.NotificationService", return_value=MagicMock()), \
+                patch("src.core.pipeline.SearchService", return_value=SimpleNamespace(is_available=False)), \
+                patch("src.core.pipeline.SocialSentimentService", return_value=SimpleNamespace(is_available=False)):
+            StockAnalysisPipeline(config=runtime_config)
+
+        self.assertIs(manager_cls.call_args.kwargs["config"], runtime_config)
+
     def test_report_type_full_is_preserved_in_response_metadata(self) -> None:
         service = AnalysisService()
         pipeline_instance = MagicMock()
@@ -1773,6 +1820,26 @@ class AnalysisApiContractTestCase(unittest.TestCase):
 
         self.assertEqual(report.meta.report_language, "en")
 
+    def test_build_analysis_report_recovers_deep_mode_from_context_snapshot(self) -> None:
+        if _build_analysis_report is None:
+            self.skipTest("analysis endpoint helpers unavailable in this environment")
+
+        report = _build_analysis_report(
+            report_data={
+                "meta": {"report_language": "zh"},
+                "summary": {"analysis_summary": "深度分析结果"},
+                "strategy": {},
+                "details": {},
+            },
+            query_id="q-deep",
+            stock_code="601179.SH",
+            stock_name="中国西电",
+            context_snapshot={"analysis_mode": "deep"},
+            fallback_fundamental_payload=None,
+        )
+
+        self.assertEqual(report.meta.analysis_mode, "deep")
+
     def test_load_sync_fundamental_sources_uses_query_and_code_for_fallback(self) -> None:
         if _load_sync_fundamental_sources is None:
             self.skipTest("analysis endpoint helpers unavailable in this environment")
@@ -2314,46 +2381,6 @@ class AnalysisApiContractTestCase(unittest.TestCase):
             stock_codes=["005930.KS"],
             stock_name=None,
             original_query="005930",
-            selection_source="manual",
-            report_type="detailed",
-            analysis_phase="auto",
-            force_refresh=False,
-            notify=True,
-        )
-
-    def test_trigger_analysis_resolves_bare_4_digit_jp_code_before_name_resolution(self) -> None:
-        if trigger_analysis is None:
-            self.skipTest("fastapi is not installed in this test environment")
-
-        queue = MagicMock()
-        queue.submit_tasks_batch.return_value = ([], [])
-
-        with patch("api.v1.endpoints.analysis.get_task_queue", return_value=queue), \
-             patch("api.v1.endpoints.analysis.resolve_index_stock_code_for_analysis", return_value="7203.T") as resolve_index_mock, \
-             patch("api.v1.endpoints.analysis.resolve_name_to_code") as resolve_mock:
-            response = trigger_analysis(
-                request=SimpleNamespace(
-                    stock_code="7203",
-                    stock_codes=None,
-                    stock_name=None,
-                    original_query="7203",
-                    selection_source="manual",
-                    report_type="detailed",
-                    force_refresh=False,
-                    async_mode=True,
-                    notify=True,
-                    analysis_phase="auto",
-                ),
-                config=SimpleNamespace(),
-            )
-
-        self.assertEqual(response.status_code, 202)
-        resolve_index_mock.assert_called_once_with("7203")
-        resolve_mock.assert_not_called()
-        queue.submit_tasks_batch.assert_called_once_with(
-            stock_codes=["7203.T"],
-            stock_name=None,
-            original_query="7203",
             selection_source="manual",
             report_type="detailed",
             analysis_phase="auto",

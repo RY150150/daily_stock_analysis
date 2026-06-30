@@ -31,6 +31,7 @@ from src.services.run_diagnostics import (
     get_current_diagnostic_context,
     reset_run_diagnostic_context,
 )
+from src.services.task_cancellation import TaskCancelledError
 
 logger = logging.getLogger(__name__)
 
@@ -61,6 +62,7 @@ class AnalysisService:
         query_source: str = "api",
         portfolio_context: Optional[Dict[str, Any]] = None,
         report_language: Optional[str] = None,
+        analysis_mode: str = "basic",
     ) -> Optional[Dict[str, Any]]:
         """
         执行股票分析
@@ -101,6 +103,26 @@ class AnalysisService:
             
             # 获取配置
             config = get_config()
+            normalized_analysis_mode = (analysis_mode or "basic").strip().lower()
+            if normalized_analysis_mode in {"deep", "full"}:
+                config = copy.copy(config)
+                config.ashare_direct_enabled = True
+                config.ashare_direct_deep_research_enabled = True
+                config.fundamental_stage_timeout_seconds = max(
+                    float(getattr(config, "fundamental_stage_timeout_seconds", 18.0) or 18.0),
+                    40.0,
+                )
+            elif normalized_analysis_mode == "basic":
+                config = copy.copy(config)
+                config.ashare_direct_enabled = False
+            logger.info(
+                "[AnalysisMode] stock=%s mode=%s ashare_direct=%s deep_research=%s source=%s",
+                stock_code,
+                normalized_analysis_mode,
+                bool(getattr(config, "ashare_direct_enabled", False)),
+                bool(getattr(config, "ashare_direct_deep_research_enabled", False)),
+                query_source or "api",
+            )
             normalized_report_language = normalize_report_language(report_language, default="")
             if normalized_report_language:
                 config = copy.copy(config)
@@ -115,6 +137,7 @@ class AnalysisService:
                 progress_callback=progress_callback,
                 analysis_skills=skills,
                 analysis_phase=analysis_phase,
+                analysis_mode=normalized_analysis_mode,
                 portfolio_context=portfolio_context,
             )
             
@@ -142,6 +165,8 @@ class AnalysisService:
             # 构建响应
             return self._build_analysis_response(result, query_id, report_type=rt.value)
             
+        except TaskCancelledError:
+            raise
         except Exception as e:
             self.last_error = str(e)
             logger.error(f"分析股票 {stock_code} 失败: {e}", exc_info=True)
@@ -211,6 +236,7 @@ class AnalysisService:
                 "stock_name": stock_name,
                 "report_type": report_type,
                 "report_language": report_language,
+                "analysis_mode": getattr(result, "analysis_mode", "basic") or "basic",
                 "current_price": result.current_price,
                 "change_pct": result.change_pct,
                 "model_used": getattr(result, "model_used", None),
